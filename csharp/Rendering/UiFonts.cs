@@ -27,12 +27,12 @@ namespace OpenPixel.Rendering
         private static readonly object Sync = new();
         private static readonly string[] EmbeddedFonts =
         {
+            "OpenPixel.Fonts.GeistMono-Regular.ttf",
+            "OpenPixel.Fonts.GeistMono-Medium.ttf",
             "OpenPixel.Fonts.Geist-Regular.ttf",
             "OpenPixel.Fonts.Geist-Medium.ttf",
             "OpenPixel.Fonts.Geist-SemiBold.ttf",
             "OpenPixel.Fonts.Geist-Bold.ttf",
-            "OpenPixel.Fonts.GeistMono-Regular.ttf",
-            "OpenPixel.Fonts.GeistMono-Medium.ttf",
             "OpenPixel.Fonts.GeistPixel-Square.ttf",
             "OpenPixel.Fonts.Anurati-Regular.otf",
             "OpenPixel.Fonts.Quicksand-Bold.otf",
@@ -58,7 +58,9 @@ namespace OpenPixel.Rendering
             "OpenPixel.Fonts.Nunito-Bold.ttf"
         };
 
-        private static bool _initialized;
+        private static volatile bool _initialized;
+        private static PrivateFontCollection _monoCollection;
+        private static readonly List<byte[]> FontBuffers = new();
         private static PrivateFontCollection _collection;
         private static readonly FontFamily[] _regularByIdx = new FontFamily[6];
         private static readonly FontFamily[] _boldByIdx = new FontFamily[6];
@@ -98,31 +100,28 @@ namespace OpenPixel.Rendering
             lock (Sync)
             {
                 if (_initialized) return;
-                _initialized = true;
                 try
                 {
-                    var collection = new PrivateFontCollection();
+                    var collection = _collection = new PrivateFontCollection();
+                    // Keep the monospaced family separate from the similarly named
+                    // proportional faces when GDI+ groups private fonts.
+                    _monoCollection = new PrivateFontCollection();
                     Assembly assembly = typeof(UiFonts).Assembly;
                     foreach (string resource in EmbeddedFonts)
                     {
                         using Stream stream = assembly.GetManifestResourceStream(resource);
                         if (stream == null) continue;
-                        byte[] bytes = new byte[stream.Length];
-                        int offset = 0;
-                        while (offset < bytes.Length)
-                        {
-                            int read = stream.Read(bytes, offset, bytes.Length - offset);
-                            if (read <= 0) break;
-                            offset += read;
-                        }
-                        if (offset < bytes.Length) Array.Resize(ref bytes, offset);
+                        // GDI+ may retain the pointer. Keep one pinned buffer for
+                        // each face until its private collection has been disposed.
+                        var bytes = GC.AllocateUninitializedArray<byte>(checked((int)stream.Length), pinned: true);
+                        stream.ReadExactly(bytes);
+                        FontBuffers.Add(bytes);
+                        var target = resource.Contains("GeistMono-", StringComparison.Ordinal) ? _monoCollection : collection;
+                        try { target.AddMemoryFont(Marshal.UnsafeAddrOfPinnedArrayElement(bytes, 0), bytes.Length); } catch { }
+                        if (resource.EndsWith("GeistMono-Regular.ttf", StringComparison.Ordinal))
+                            try { _mono = new FontFamily("Geist Mono", target); } catch { }
 
-                        IntPtr memory = Marshal.AllocCoTaskMem(bytes.Length);
-                        Marshal.Copy(bytes, 0, memory, bytes.Length);
-                        try { collection.AddMemoryFont(memory, bytes.Length); } catch { }
-
-                        // GDI+ PrivateFontCollection ignores OpenType CFF (.otf) fonts on Windows.
-                        // Load Anurati-Regular.otf and Quicksand-Bold.otf via SkiaSharp so they render natively!
+                        // GDI+ may skip OpenType CFF faces. Keep the Skia fallback.
                         if (resource.EndsWith("Anurati-Regular.otf", StringComparison.OrdinalIgnoreCase))
                         {
                             try { _skAnurati ??= SKTypeface.FromStream(new MemoryStream(bytes, writable: false)); } catch { }
@@ -133,15 +132,17 @@ namespace OpenPixel.Rendering
                         }
                     }
 
-                    _collection = collection;
+                    if (_mono == null)
+                    {
+                        foreach (FontFamily family in _monoCollection.Families)
+                        {
+                            if (family.Name == "Geist Mono" || (_mono == null && family.Name == "Geist Mono Medium"))
+                                _mono = family;
+                        }
+                    }
                     foreach (FontFamily family in collection.Families)
                     {
                         string name = family.Name;
-                        if (name.IndexOf("Mono", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            _mono ??= family;
-                            continue;
-                        }
                         if (name.IndexOf("Anurati", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             _anurati ??= family;
@@ -185,6 +186,7 @@ namespace OpenPixel.Rendering
                     _mono = null;
                     _anurati = null;
                 }
+                finally { _initialized = true; }
             }
         }
 
@@ -401,8 +403,12 @@ namespace OpenPixel.Rendering
                 Array.Clear(_boldByIdx);
                 _mono = null;
                 _anurati = null;
+                _quicksand = null;
                 _collection?.Dispose();
                 _collection = null;
+                _monoCollection?.Dispose();
+                _monoCollection = null;
+                FontBuffers.Clear();
                 _initialized = false;
             }
         }
