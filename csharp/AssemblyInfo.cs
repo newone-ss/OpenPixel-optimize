@@ -13,3 +13,5 @@ using System.Reflection;
 [assembly: AssemblyVersion(OpenPixel.Core.AppVersion.Value)]
 [assembly: AssemblyFileVersion(OpenPixel.Core.AppVersion.Value)]
 [assembly: AssemblyInformationalVersion(OpenPixel.Core.AppVersion.Value)]
+
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Checks")]
