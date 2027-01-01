@@ -26,6 +26,29 @@ namespace OpenPixel.UI
         private static ClipboardEntry? _clipCopiedEntry;
         private static long _clipCopiedUntilMs;
 
+        // Only three image cards are visible. Keep their previews off the decrypt/decode path on redraw.
+        private static readonly (ClipboardEntry Entry, Bitmap Image, string Dimensions)[] _clipPreviews =
+            new (ClipboardEntry, Bitmap, string)[3];
+
+        internal static (Bitmap Image, string Dimensions) ClipboardPreview(int index, ClipboardEntry entry)
+        {
+            ref var cached = ref _clipPreviews[index];
+            if (!ReferenceEquals(cached.Entry, entry))
+            {
+                cached.Image?.Dispose();
+                cached = default;
+                if (entry?.Category == ClipboardCategory.Images && !string.IsNullOrWhiteSpace(entry.ImagePath))
+                {
+                    using var stream = new MemoryStream(PrivateFiles.ReadImage(entry.ImagePath));
+                    using var img = Image.FromStream(stream);
+                    float scale = Math.Min(1f, 640f / Math.Max(img.Width, img.Height));
+                    var preview = new Bitmap(img, Math.Max(1, (int)(img.Width * scale)), Math.Max(1, (int)(img.Height * scale)));
+                    cached = (entry, preview, $"{img.Width} \u00D7 {img.Height}");
+                }
+            }
+            return (cached.Image, cached.Dimensions);
+        }
+
         private static bool CopyClipboardEntryNow(ClipboardEntry chosen)
         {
             if (chosen == null) return false;
@@ -36,7 +59,7 @@ namespace OpenPixel.UI
                 {
                     if (chosen.Category == ClipboardCategory.Images && !string.IsNullOrEmpty(chosen.ImagePath) && File.Exists(chosen.ImagePath))
                     {
-                        byte[] bytes = File.ReadAllBytes(chosen.ImagePath);
+                        byte[] bytes = PrivateFiles.ReadImage(chosen.ImagePath);
                         using var ms = new MemoryStream(bytes);
                         using var raw = Image.FromStream(ms);
                         using var bmp = new Bitmap(raw);
@@ -560,7 +583,8 @@ namespace OpenPixel.UI
                 r.G.Clip = prevClip;
 
                 // One line per tab change: the time from "tab changed" to "new page drawn".
-                if (state.TabSwitchRequestedMs > 0)
+                if (state.TabSwitchRequestedMs > 0 && state.ActivePanel == state.ShownPanel &&
+                    openAlpha * panelAlpha > 0.02f)
                 {
                     long took = ConfigManager.GetTickMs() - state.TabSwitchRequestedMs;
                     state.TabSwitchRequestedMs = 0;
@@ -2649,8 +2673,6 @@ namespace OpenPixel.UI
                     r.DrawTextStr("Send to phone", new RectangleF(phoneBtn.X + 26.0f, phoneBtn.Y, phoneTextW, 26.0f), 11.4f, true, Color.FromArgb(255, 16, 16, 18));
                     r.AddHitRegion("shelf-phone", phoneBtn, () =>
                     {
-                        state.SendToPhoneUrl = $"http://{state.LocalPrivateIp}:{s.PcDeckPort}/shelf";
-                        state.SendToPhoneQrActive = true;
                         PhoneTransferQrWindow.ShowFor(state);
                     });
 
@@ -2825,7 +2847,13 @@ namespace OpenPixel.UI
 
                     r.DrawTextStr("Clear", new RectangleF(bodyLeft + bodyW - 82.0f, bodyTop + 1.0f, 52.0f, 20.0f), 11.8f, false, theme.TextMuted, hAlign: StringAlignment.Far);
                     r.AddHitRegion("clip-clear", new RectangleF(bodyLeft + bodyW - 82.0f, bodyTop - 2.0f, 54.0f, 26.0f),
-                        () => { state.ClipboardHistory.RemoveAll(e => !e.IsPinned && e.Category != ClipboardCategory.Snippets); state.ClipboardScrollOffset = 0; });
+                        () =>
+                        {
+                            var removed = state.ClipboardHistory.FindAll(e => !e.IsPinned && e.Category != ClipboardCategory.Snippets);
+                            state.ClipboardHistory.RemoveAll(e => !e.IsPinned && e.Category != ClipboardCategory.Snippets);
+                            foreach (var item in removed) PrivateFiles.RemoveUnusedImage(state, item);
+                            state.ClipboardScrollOffset = 0;
+                        });
                     r.DrawLucideIcon("layout-grid", bodyLeft + bodyW - 14.0f, bodyTop + 10.0f, 14.0f, theme.TextMuted);
 
                     var filtered = new List<ClipboardEntry>();
@@ -2852,6 +2880,8 @@ namespace OpenPixel.UI
                     float cardW = (bodyW - cardGap * 2.0f) / 3.0f;
                     float cardH = Math.Clamp((top + height - 10.0f) - (bodyTop + 34.0f), 88.0f, Math.Max(138.0f, height - 86.0f));
                     long nowClipMs = ConfigManager.GetTickMs();
+                    for (int k = 0; k < _clipPreviews.Length; ++k)
+                        if (k >= shown.Count || shown[k].Category != ClipboardCategory.Images) ClipboardPreview(k, null);
 
                     for (int i = 0; i < shown.Count; ++i)
                     {
@@ -2958,17 +2988,17 @@ namespace OpenPixel.UI
                             {
                                 using Region prev = r.G.Clip;
                                 r.G.SetClip(clipPath, CombineMode.Intersect);
-                                if (!string.IsNullOrEmpty(item.ImagePath) && File.Exists(item.ImagePath))
+                                try
                                 {
-                                    try
+                                    var preview = ClipboardPreview(i, item);
+                                    if (preview.Image != null)
                                     {
-                                        using var img = Image.FromFile(item.ImagePath);
-                                        r.G.DrawImage(img, shot);
-                                        imageDims = $"{img.Width} \u00D7 {img.Height}";
+                                        r.G.DrawImage(preview.Image, shot);
+                                        imageDims = preview.Dimensions;
                                         drew = true;
                                     }
-                                    catch { drew = false; }
                                 }
+                                catch { drew = false; }
                                 if (!drew)
                                 {
                                     r.FillRoundedRect(shot, 0.0f, Color.FromArgb(18, 255, 255, 255));
@@ -3951,7 +3981,7 @@ namespace OpenPixel.UI
                                     {
                                         // Open the local web deck (trackpad/remote) in browser
                                         string ip = string.IsNullOrWhiteSpace(state.LocalPrivateIp) ? "127.0.0.1" : state.LocalPrivateIp;
-                                        string url = $"http://{ip}:{s.PcDeckPort}/";
+                                        string url = $"https://{ip}:{s.PcDeckTlsPort}/ios";
                                         _ = System.Threading.Tasks.Task.Run(() =>
                                         {
                                             try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); } catch { }

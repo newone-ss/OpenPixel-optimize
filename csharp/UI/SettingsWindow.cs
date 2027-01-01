@@ -2216,7 +2216,7 @@ namespace OpenPixel.UI
                             TrackSearchAnchor("Taskbar style", "Switch between the OpenPixel bottom notch taskbar and a floating macOS Dock.", paneX, py, paneW, 54.0f, contentTheme);
                             _renderer.DrawTextStr("Taskbar style", new RectangleF(paneX, py, paneW * 0.5f, 18.0f), 11.2f, true, contentTheme.TextPrimary);
                             _renderer.DrawTextStr("Choose the OpenPixel notch taskbar or a floating macOS Dock with magnifying icons, running dots, and Trash.",
-                                new RectangleF(paneX, py + 18.0f, paneW - 220.0f, 34.0f), 9.0f, false, contentTheme.TextMuted);
+                                new RectangleF(paneX, py + 18.0f, paneW - 220.0f, 34.0f), 9.0f, false, contentTheme.TextMuted, compactText: "Choose the notch taskbar or macOS Dock.");
                             string[] styleNames = { "OpenPixel", "macOS Dock" };
                             float btnW = 98.0f, btnGap = 6.0f;
                             float bx0 = paneX + paneW - (btnW * 2 + btnGap);
@@ -2242,7 +2242,7 @@ namespace OpenPixel.UI
                             // One-click reset to match original Windows pinned order
                             _renderer.DrawTextStr("Sync pins from Windows", new RectangleF(paneX, py, paneW - 120.0f, 18.0f), 10.6f, true, contentTheme.TextPrimary);
                             _renderer.DrawTextStr("Reset your custom taskbar order to match your original Windows pinned shortcuts.",
-                                new RectangleF(paneX, py + 17.0f, paneW - 120.0f, 20.0f), 8.9f, false, contentTheme.TextMuted);
+                                new RectangleF(paneX, py + 17.0f, paneW - 120.0f, 20.0f), 8.9f, false, contentTheme.TextMuted, compactText: "Restore the order of your Windows pins.");
                             var syncBtn = new RectangleF(paneX + paneW - 96.0f, py + 4.0f, 96.0f, 28.0f);
                             _renderer.FillRoundedRect(syncBtn, 8.0f, Color.FromArgb(255, 26, 26, 32));
                             _renderer.DrawRoundedRect(syncBtn, 8.0f, Color.FromArgb(255, 58, 58, 66), 1.0f);
@@ -2969,7 +2969,8 @@ namespace OpenPixel.UI
                             });
                             SmallButton("Revoke all", deckTextX + 104, py + 106, 96, contentTheme, () =>
                             {
-                                _state.PairedDeckDevices.Clear();
+                                lock (_state.SyncRoot) _state.PairedDeckDevices.Clear();
+                                LocalNetworkServers.SavePairedDevices(_state);
                                 _forceShowPairingQr = false;
                                 RenderNow();
                             });
@@ -3730,7 +3731,7 @@ namespace OpenPixel.UI
                 });
             }
 
-            _renderer.DrawTextStr("Live interactive preview — click pill, play, skip, scrub, or change theme.", new RectangleF(x + 12, y + 118, w - 134, 20), 9.6f, false, Color.FromArgb(215, 239, 237, 232));
+            _renderer.DrawTextStr("Live interactive preview — click pill, play, skip, scrub, or change theme.", new RectangleF(x + 12, y + 118, w - 134, 20), 9.6f, false, Color.FromArgb(215, 239, 237, 232), compactText: "Preview: play, skip, scrub or change theme.");
             var pillBg = new RectangleF(x + w - 114, y + 115, 104, 23);
             _renderer.FillRoundedRect(pillBg, 11.5f, Color.FromArgb(190, 11, 11, 12));
             var restBtn = new RectangleF(pillBg.X + 2, pillBg.Y + 2, 50, 19);

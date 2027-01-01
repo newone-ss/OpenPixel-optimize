@@ -2382,7 +2382,8 @@ namespace OpenPixel.UI
             string title = m.HasSession && !string.IsNullOrWhiteSpace(m.Title) ? m.Title : "Nothing playing";
             string author = m.HasSession && !string.IsNullOrWhiteSpace(m.Artist) ? m.Artist : "Play music on Spotify or web";
             _renderer.DrawTextStr(title, new RectangleF(textX, artRect.Y + 6.0f * k, textW, 22.0f * k), 12.5f * k, true, primaryInk);
-            _renderer.DrawTextStr(author, new RectangleF(textX, artRect.Y + 29.0f * k, textW, 18.0f * k), 10.0f * k, false, secondaryInk);
+            _renderer.DrawTextStr(author, new RectangleF(textX, artRect.Y + 29.0f * k, textW, 18.0f * k), 10.0f * k, false, secondaryInk,
+                compactText: m.HasSession && !string.IsNullOrWhiteSpace(m.Artist) ? null : "Spotify or web");
 
             // Interactive progress/seek bar along the bottom
             float barY = Height - 13.0f * k;

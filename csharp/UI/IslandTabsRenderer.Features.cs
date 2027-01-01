@@ -286,7 +286,7 @@ namespace OpenPixel.UI
                     9.6f, true, theme.Accent, mono: true);
                 r.DrawTextStr("Supports PowerShell & CMD, cd navigation, and scrollable history.",
                     new RectangleF(contentArea.X, contentArea.Y + 26.0f, contentArea.Width, 18.0f),
-                    8.9f, false, theme.TextMuted, mono: true);
+                    8.9f, false, theme.TextMuted, mono: true, compactText: "PowerShell & CMD, cd and scrollable history.");
             }
             else
             {
@@ -339,7 +339,7 @@ namespace OpenPixel.UI
 
             r.DrawTextStr("GitHub", new RectangleF(x, y - 1.0f, 90.0f, 24.0f), 15.0f, true, theme.TextPrimary);
             r.DrawTextStr(user.Length > 0 ? $"@{user} · {(state.GitHub.ShowReposView ? state.GitHub.Repos.Count + " " + Localization.T("repos") : selYear.ToString(CultureInfo.InvariantCulture))}" : "Your GitHub graph & repos",
-                new RectangleF(x, y + 21.0f, w - 310.0f, 15.0f), 9.2f, false, theme.TextMuted);
+                new RectangleF(x, y + 21.0f, w - 264.0f, 15.0f), 9.2f, false, theme.TextMuted);
 
             // Header controls: [Repos/Graph] [< YYYY >] [User] [Sync]
             float rightX = x + w;
@@ -1260,7 +1260,7 @@ namespace OpenPixel.UI
             WallpaperService.EnsureFiles(state);
             string folder = WallpaperService.CurrentFolder(state);
             r.DrawTextStr("Wallpapers", new RectangleF(x, y - 1.0f, 180.0f, 24.0f), 15.0f, true, theme.TextPrimary);
-            r.DrawTextStr(ShortenPath(folder, 54), new RectangleF(x, y + 21.0f, w - 160.0f, 15.0f), 8.9f, false, theme.TextMuted);
+            r.DrawTextStr(ShortenPath(folder, 54), new RectangleF(x, y + 21.0f, w - 160.0f, 15.0f), 8.9f, false, theme.TextMuted, compactText: ShortenPath(folder, 30));
             // Right-anchored chips: a longer translated word grows leftwards, so the
             // card edge and the English layout stay where they are.
             float pickW = 112.0f + TranslatedExtra(r, state, "Desktop Picker", 9.7f, true);

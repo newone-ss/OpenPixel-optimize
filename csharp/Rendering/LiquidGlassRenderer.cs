@@ -1006,11 +1006,11 @@ namespace OpenPixel.Rendering
         public void DrawTextStr(
             string text, RectangleF rect, float fontSizeDip, bool bold, Color color,
             bool mono = false, StringAlignment hAlign = StringAlignment.Near,
-            StringAlignment vAlign = StringAlignment.Center, bool noWrap = true)
+            StringAlignment vAlign = StringAlignment.Center, bool noWrap = true, string compactText = null)
         {
             if (_g == null || string.IsNullOrEmpty(text) || rect.Width <= 1 || rect.Height <= 1) return;
             long textProbeStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            try { DrawTextStrCore(text, rect, fontSizeDip, bold, color, mono, hAlign, vAlign, noWrap); }
+            try { DrawTextStrCore(text, rect, fontSizeDip, bold, color, mono, hAlign, vAlign, noWrap, compactText); }
             finally { TextMs += System.Diagnostics.Stopwatch.GetElapsedTime(textProbeStart).TotalMilliseconds; }
         }
 
@@ -1037,12 +1037,11 @@ namespace OpenPixel.Rendering
 
         private void DrawTextStrCore(
             string text, RectangleF rect, float fontSizeDip, bool bold, Color color,
-            bool mono, StringAlignment hAlign, StringAlignment vAlign, bool noWrap)
+            bool mono, StringAlignment hAlign, StringAlignment vAlign, bool noWrap, string compactText)
         {
             // Display-language lookup. This is the single choke point for almost every
             // label the app draws, so changing the language shows on the next repaint.
             text = Localization.T(text);
-            TextDrawnProbe.Record(text);
             rect = new RectangleF(
                 SpringPresets.SnapDipToWholePixel(rect.X, _dpiScale),
                 SpringPresets.SnapDipToWholePixel(rect.Y, _dpiScale),
@@ -1113,6 +1112,15 @@ namespace OpenPixel.Rendering
                     font = PickFont(fitDip, 5.5f);
                 }
             }
+
+            // Keep the original wording whenever it fits. Only the caller can
+            // provide a shorter equivalent for a constrained, single-line label.
+            if (compactText != null && noWrap && MeasureLineWidth(text, font, sf) > rect.Width)
+            {
+                DrawTextStrCore(compactText, rect, fontSizeDip, bold, color, mono, hAlign, vAlign, true, null);
+                return;
+            }
+            TextDrawnProbe.Record(text);
 
             // A self-test needs to know when a single-line label does not fit its box.
             if (TextFitProbe.Enabled && noWrap && rect.Width > 10.0f)
