@@ -421,8 +421,8 @@ public sealed class Tier2_R1_R3_BoundaryTests
     [Fact]
     public void F06_BVA_RenderAlbumBackdropGuardsNullOrEmptyMedia()
     {
-        IReadOnlyList<SourceMatch> guard = SourceInspector.FindMatchesInCSharp(@"RenderAlbumBackdrop[\s\S]{0,200}(HasSession|AlbumArt)");
-        Assert.NotEmpty(guard);
+        string source = File.ReadAllText(Path.Combine(TestWorkspace.RepoRoot, "csharp", "Rendering", "LiquidGlassRenderer.cs"));
+        Assert.Matches(@"void\s+RenderAlbumBackdrop\([^)]*\)\s*\{\s*if\s*\([^)]*media\s*==\s*null\s*\|\|\s*!media\.HasSession\)\s*return;", source);
     }
 
     // =========================================================================

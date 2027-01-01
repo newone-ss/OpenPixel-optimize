@@ -43,7 +43,7 @@ public static class AndroidHarnessRunner
     public static string JavaPath => Path.Combine(JbrBinDir, "java.exe");
 
     public static string AndroidSdkRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Android", "Sdk");
+        Environment.GetEnvironmentVariable("ANDROID_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Android", "Sdk");
 
     public static string BuildToolsDir
     {

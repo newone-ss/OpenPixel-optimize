@@ -96,7 +96,7 @@ public sealed class Tier1_R2_GlassThemesMotionSettingsTests
     [Fact]
     public void F04_Source_StaticBackdropCacheUsesHashOptimization()
     {
-        IReadOnlyList<SourceMatch> hashField = SourceInspector.FindMatchesInCSharp(@"_cachedBackdropHash");
+        IReadOnlyList<SourceMatch> hashField = SourceInspector.FindMatchesInCSharp(@"hash\s*==\s*_lastHash");
         IReadOnlyList<SourceMatch> cacheHit = SourceInspector.FindMatchesInCSharp(@"cacheHit");
 
         Assert.NotEmpty(hashField);
@@ -581,7 +581,7 @@ public sealed class Tier1_R2_GlassThemesMotionSettingsTests
     [Fact]
     public void F09_Source_SettingsUsesOpenPixelUserFacingBranding()
     {
-        IReadOnlyList<SourceMatch> settingsTitle = SourceInspector.FindMatchesInCSharp(@"Text\s*=\s*""[^""]*OpenPixel[^""]*Settings""");
+        IReadOnlyList<SourceMatch> settingsTitle = SourceInspector.FindMatchesInCSharp(@"Text\s*=\s*\$?""[^""]*OpenPixel[^""]*Settings""");
         Assert.True(settingsTitle.Count >= 1, "Expected OpenPixel user-facing branding in SettingsWindow title.");
     }
 

@@ -807,7 +807,10 @@ public static class MediaAndFixtureBuilder
                 string[] parts = firstLine.Split(' ');
                 string target = parts.Length > 1 ? parts[1] : "/";
 
-                (int status, string json) = DispatchPath(target);
+                const string prefix = "Authorization: Bearer ";
+                string? headerValue = rawReq.Split("\r\n").FirstOrDefault(line =>
+                    line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                (int status, string json) = DispatchPath(target, headerValue?[prefix.Length..]);
                 string statusText = status switch
                 {
                     200 => "OK",
@@ -827,7 +830,7 @@ public static class MediaAndFixtureBuilder
             }
         }
 
-        private (int Status, string Json) DispatchPath(string target)
+        private (int Status, string Json) DispatchPath(string target, string? token)
         {
             int qIdx = target.IndexOf('?');
             string path = qIdx >= 0 ? target[..qIdx] : target;
@@ -875,7 +878,6 @@ public static class MediaAndFixtureBuilder
                 }));
             }
 
-            string token = GetParam("token");
             if (string.IsNullOrEmpty(token) || token != IssuedToken)
                 return (401, "{\"error\":\"Device not paired or revoked\"}");
 

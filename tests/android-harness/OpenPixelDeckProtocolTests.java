@@ -385,7 +385,7 @@ public final class OpenPixelDeckProtocolTests {
                         body = "{\"paired\":false,\"error\":\"Invalid code\"}";
                     }
                 } else if (path.startsWith("/deck/state")) {
-                    if (path.contains("token=jvm-token-abc")) {
+                    if (req.contains("Authorization: Bearer jvm-token-abc") && !path.contains("token=")) {
                         body = "{\"pcName\":\"Desk-JVM-Test\",\"cpu\":31,\"gpu\":18,\"ram\":52,\"cpuTempAvailable\":true,\"cpuTempC\":58,"
                                 + "\"gpuTempAvailable\":true,\"gpuTempC\":51,\"recording\":false,\"recordingSec\":0,"
                                 + "\"micMuted\":false,\"volume\":70,\"muted\":false,"

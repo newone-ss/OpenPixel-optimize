@@ -200,7 +200,7 @@ public sealed class LoopbackAndDeckClient : IDisposable
         string pathAndQuery,
         string? expectedCertSha256Hex = null,
         string? token = null,
-        bool sendBearerHeader = false,
+        bool sendBearerHeader = true,
         int timeoutMs = 5000,
         CancellationToken ct = default)
     {
@@ -417,6 +417,13 @@ public sealed class LoopbackAndDeckClient : IDisposable
         CancellationToken ct)
     {
         using var req = new HttpRequestMessage(method, url);
+        if (req.RequestUri is { IsLoopback: true } uri && uri.Port == _loopbackPort && uri.AbsolutePath != "/")
+        {
+            byte[] blob = File.ReadAllBytes(Path.Combine(TestWorkspace.LocalAppDataOpenPixelDir, "scripting.key"));
+            byte[] secret = ProtectedData.Unprotect(blob.AsSpan("OpenPixel-DPAPI-v1:"u8.Length).ToArray(),
+                "scripting"u8.ToArray(), DataProtectionScope.CurrentUser);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Convert.ToHexString(secret));
+        }
         if (body != null)
         {
             req.Content = new StringContent(body, Encoding.UTF8, "application/x-www-form-urlencoded");

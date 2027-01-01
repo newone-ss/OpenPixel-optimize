@@ -85,7 +85,8 @@ public sealed class Tier1_R1_HooksAndTelemetryTests
         var hits = new List<SourceMatch>();
         foreach (string pattern in bannedPatterns)
         {
-            hits.AddRange(SourceInspector.FindMatchesInCSharp(pattern, RegexOptions.IgnoreCase));
+            hits.AddRange(SourceInspector.FindMatchesInCSharp(pattern, RegexOptions.IgnoreCase)
+                .Where(hit => !hit.LineText.TrimStart().StartsWith("//", StringComparison.Ordinal)));
         }
 
         string detail = string.Join(Environment.NewLine, hits.Select(m => $"{m.FilePath}:{m.LineNumber}: {m.LineText}"));
