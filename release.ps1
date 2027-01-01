@@ -40,6 +40,7 @@ param(
     [string]$Version = "",
     [string]$Notes = "",
     [string]$ReleaseRepo = "JustNightt/OpenPixel",
+    [string]$SigningThumbprint = "",
     [switch]$IncludeAndroid,
     [switch]$DryRun,
     [switch]$SkipGitPush
@@ -51,6 +52,20 @@ Set-Location $Root
 
 function Step([string]$text) { Write-Host "`n==> $text" -ForegroundColor Cyan }
 function Fail([string]$text) { Write-Host "`nERROR: $text" -ForegroundColor Red; exit 1 }
+
+if ($ReleaseRepo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { Fail "Invalid GitHub release repository" }
+$SigningArgs = @("-p:UpdateRepository=$ReleaseRepo")
+if (!$DryRun) {
+    if ($SigningThumbprint -notmatch '^[a-fA-F0-9]{40}$') { Fail "Supply -SigningThumbprint for an RSA code signing certificate." }
+    $Certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint"
+    $SigningKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+    if (!$SigningKey) { Fail "RSA private key not available" }
+    $SigningArgs += "-p:SigningCertificate=$([Convert]::ToBase64String($Certificate.RawData))"
+}
+function Set-ReleaseSignature([string]$File) {
+    $signature = Set-AuthenticodeSignature -FilePath $File -Certificate $Certificate -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+    if ($signature.Status -ne 'Valid') { Fail "Signature verification failed for $File" }
+}
 
 $VersionFile = Join-Path $Root "version.txt"
 if (-not (Test-Path $VersionFile)) { Fail "version.txt not found." }
@@ -102,11 +117,11 @@ else {
 }
 
 Step "Building Release"
-& dotnet build (Join-Path $Root "OpenPixel.csproj") -c Release
+& dotnet build (Join-Path $Root "OpenPixel.csproj") -c Release -p:SkipRootRefresh=true -p:RestoreLockedMode=true @SigningArgs
 if ($LASTEXITCODE -ne 0) { Fail "dotnet build failed." }
 
-$BuiltDll = Join-Path $Root "OpenPixel.dll"
-if (-not (Test-Path $BuiltDll)) { Fail "OpenPixel.dll was not produced in the repo root." }
+$BuiltDll = Join-Path $Root "bin\Release\net10.0-windows10.0.19041.0\OpenPixel.dll"
+if (-not (Test-Path $BuiltDll)) { Fail "Release build did not produce OpenPixel.dll." }
 $builtVersion = [System.Reflection.AssemblyName]::GetAssemblyName($BuiltDll).Version
 if ($null -eq $builtVersion -or -not $builtVersion.ToString().StartsWith("$Version.")) {
     Fail "Built assembly version is '$builtVersion', expected $Version. Check version.txt / the generated AppVersion."
@@ -114,11 +129,12 @@ if ($null -eq $builtVersion -or -not $builtVersion.ToString().StartsWith("$Versi
 
 Step "Publishing self-contained Windows bundle"
 if (Test-Path $BundleDir) { Remove-Item $BundleDir -Recurse -Force }
-& dotnet publish (Join-Path $Root "OpenPixel.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishReadyToRun=true -o $BundleDir
+& dotnet publish (Join-Path $Root "OpenPixel.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishReadyToRun=true -p:SkipRootRefresh=true -o $BundleDir @SigningArgs
 if ($LASTEXITCODE -ne 0) { Fail "dotnet publish failed." }
 if (-not (Test-Path (Join-Path $BundleDir "OpenPixel.exe"))) { Fail "Published bundle has no OpenPixel.exe." }
 if (-not (Test-Path (Join-Path $BundleDir "OpenPixel.dll"))) { Fail "Published bundle has no OpenPixel.dll." }
 
+if (!$DryRun) { Set-ReleaseSignature (Join-Path $BundleDir "OpenPixel.exe") }
 Step "Zipping Windows bundle"
 New-Item -ItemType Directory -Force -Path (Split-Path $ZipPath) | Out-Null
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
@@ -155,10 +171,18 @@ else {
 }
 
 $Assets = @($ZipPath)
-if (-not $DryRun) { $Assets += $SetupPath }
+if (-not $DryRun) {
+    Set-ReleaseSignature $SetupPath
+    $digest = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
+    $name = Split-Path -Leaf $ZipPath
+    $data = [Text.Encoding]::UTF8.GetBytes("v$Version`n$name`n$digest")
+    $bytes = $SigningKey.SignData($data, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    [IO.File]::WriteAllBytes("$ZipPath.sig", $bytes)
+    $Assets += @($SetupPath, "$ZipPath.sig")
+}
 if ($IncludeAndroid) {
     Step "Building Android APK"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "App\build_apk.ps1")
+    & (Join-Path $Root "App\build_apk.ps1") -Release:(!$DryRun)
     if ($LASTEXITCODE -ne 0) { Fail "Android build failed." }
     $apk = Join-Path $Root "App\main.apk"
     if (-not (Test-Path $apk)) { Fail "App\main.apk was not produced." }

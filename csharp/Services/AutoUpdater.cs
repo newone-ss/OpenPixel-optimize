@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -34,14 +36,12 @@ namespace OpenPixel.Services
     /// </summary>
     public static class AutoUpdater
     {
-        public const string RepoOwner = "JustNightt";
-        public const string RepoName = "OpenPixel";
         // Generated from version.txt by OpenPixel.csproj. AssemblyInfo, the tray,
         // the Settings About pane and the Android build all use this same number.
         public const string CurrentVersion = OpenPixel.Core.AppVersion.Value;
 
         private const string ReleasesApi =
-            $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases?per_page=50";
+            $"https://api.github.com/repos/{AppVersion.UpdateRepository}/releases?per_page=50";
 
         private static readonly HttpClient Http = CreateHttpClient(TimeSpan.FromSeconds(45));
         private static readonly HttpClient DownloadHttp = CreateHttpClient(TimeSpan.FromMinutes(15));
@@ -60,6 +60,34 @@ namespace OpenPixel.Services
         private static readonly List<ReleaseInfo> _releases = new();
 
         private static volatile string _stagedTag = "";
+        private static string _verifiedDigest;
+        internal static bool VerifyRelease(RSA signer, string tag, string name, string digest, byte[] signature) =>
+            signer.VerifyData(Encoding.UTF8.GetBytes($"{tag}\n{name}\n{digest}"), signature,
+                HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+
+        private static async Task<string> CheckReleaseAsync(ReleaseInfo release, string path)
+        {
+            using var cert = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(AppVersion.SigningCertificate));
+            using var signer = cert.GetRSAPublicKey() ?? throw new CryptographicException("Invalid publisher key");
+            using var file = File.OpenRead(path);
+            string digest = Convert.ToHexString(await SHA256.HashDataAsync(file).ConfigureAwait(false));
+            string sidecar = path + ".sig";
+            byte[] signature = File.Exists(sidecar) && new FileInfo(sidecar).Length <= 1024
+                ? File.ReadAllBytes(sidecar) : Array.Empty<byte>();
+            if (!VerifyRelease(signer, release.Tag, release.AssetName, digest, signature))
+            {
+                using var response = await DownloadHttp.GetAsync(release.DownloadUrl + ".sig",
+                    HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                await response.Content.LoadIntoBufferAsync(1024).ConfigureAwait(false);
+                signature = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                if (!VerifyRelease(signer, release.Tag, release.AssetName, digest, signature))
+                    throw new CryptographicException("Update publisher verification failed");
+                File.WriteAllBytes(sidecar, signature);
+            }
+            return digest;
+        }
+
         private static volatile string _stagedPath = "";
         private static volatile bool _stagedIsZip = false;
 
@@ -261,7 +289,7 @@ namespace OpenPixel.Services
                     if (item.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True) continue;
 
                     string tag = item.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
-                    if (string.IsNullOrWhiteSpace(tag)) continue;
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(tag, @"\Av[0-9]+\.[0-9]+\.[0-9]+\z")) continue;
 
                     string notes = item.TryGetProperty("body", out var bodyEl) ? (bodyEl.GetString() ?? "").Trim() : "";
                     DateTimeOffset published = DateTimeOffset.MinValue;
@@ -281,6 +309,8 @@ namespace OpenPixel.Services
                             long size = asset.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out long parsedSize) ? parsedSize : 0;
                             if (string.IsNullOrEmpty(assetName) || string.IsNullOrEmpty(assetUrl)) continue;
 
+                            if (assetUrl != $"https://github.com/{AppVersion.UpdateRepository}/releases/download/{tag}/{assetName}" ||
+                                (assetName != $"OpenPixel-{tag}-win-x64.zip" && assetName != "OpenPixel.exe")) continue;
                             string lower = assetName.ToLowerInvariant();
                             if (lower.EndsWith(".zip") && !lower.Contains("android") && !lower.Contains("apk"))
                             {
@@ -437,6 +467,17 @@ namespace OpenPixel.Services
                     return;
                 }
 
+                if (string.IsNullOrEmpty(AppVersion.SigningCertificate))
+                    throw new InvalidOperationException("No trusted publisher configured for this build.");
+                string path = await DownloadReleaseAsync(release).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    SetStatus("The download did not finish. Try again.", 0);
+                    return;
+                }
+
+                _verifiedDigest = await CheckReleaseAsync(release, path).ConfigureAwait(false);
+
                 // A downgrade is a deliberate act: stop the automatic path so it
                 // cannot overwrite the choice on the next check. An upgrade keeps
                 // the user's auto-update choice as it is.
@@ -449,13 +490,6 @@ namespace OpenPixel.Services
                         state.Settings.PendingUpdateNotes = release.Notes;
                     }
                     ConfigManager.SaveAtomic(state);
-                }
-
-                string path = await DownloadReleaseAsync(release).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(path) || !File.Exists(path))
-                {
-                    SetStatus("The download did not finish. Try again.", 0);
-                    return;
                 }
 
                 // A downgrade must stay put. Older builds (before the opt-in
@@ -533,6 +567,7 @@ namespace OpenPixel.Services
                 int read;
                 while ((read = await net.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
                 {
+                    if (copied + read > 1024L * 1024 * 1024) throw new IOException("Unexpected update size");
                     await fs.WriteAsync(buffer, 0, read).ConfigureAwait(false);
                     copied += read;
                     if (total > 0)
@@ -650,13 +685,16 @@ namespace OpenPixel.Services
                 string escMarker = UpdateMarkerPath.Replace("'", "''");
                 string targetExe = Path.Combine(appDir, "OpenPixel.exe").Replace("'", "''");
 
+                // Hold a read lock from the final hash check through the copy.
+                if (string.IsNullOrEmpty(_verifiedDigest)) return;
+                sb.AppendLine($"$payload = [IO.File]::OpenRead('{escStage}')");
+                sb.AppendLine($"if (!$payload -or (Get-FileHash -InputStream $payload -Algorithm SHA256).Hash -ne '{_verifiedDigest}') {{ exit 1 }}");
                 sb.AppendLine("for ($i = 0; $i -lt 40; $i++) {");
                 sb.AppendLine("  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }");
                 sb.AppendLine("  Start-Sleep -Milliseconds 250");
                 sb.AppendLine("}");
-                // Kill main process AND any sibling OpenPixel process (e.g. --watchdog) running from the same folder
-                sb.AppendLine("Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue");
-                sb.AppendLine($"Get-Process -Name 'OpenPixel*' -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith('{escAppDir}', [StringComparison]::OrdinalIgnoreCase) }} | Stop-Process -Force -ErrorAction SilentlyContinue");
+                // Only stop this installation and its watchdog. The original PID can be reused.
+                sb.AppendLine($"Get-Process -Name 'OpenPixel*' -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq '{escExe}' }} | Stop-Process -Force -ErrorAction SilentlyContinue");
                 sb.AppendLine("Start-Sleep -Milliseconds 450");
 
                 // Only write the "installed" marker after every file copied cleanly.
@@ -667,8 +705,8 @@ namespace OpenPixel.Services
                 if (_stagedIsZip)
                 {
                     string extractDir = Path.Combine(stageDir, "extracted").Replace("'", "''");
-                    sb.AppendLine($"  if (Test-Path '{extractDir}') {{ Remove-Item '{extractDir}' -Recurse -Force }}");
-                    sb.AppendLine($"  Expand-Archive -Path '{escStage}' -DestinationPath '{extractDir}' -Force");
+                    sb.AppendLine($"  if (Test-Path -LiteralPath '{extractDir}') {{ Remove-Item -LiteralPath '{extractDir}' -Recurse -Force }}");
+                    sb.AppendLine($"  Expand-Archive -LiteralPath '{escStage}' -DestinationPath '{extractDir}' -Force");
                     sb.AppendLine($"  $srcRoot = '{extractDir}'");
                     sb.AppendLine("  $entries = @(Get-ChildItem -Path $srcRoot)");
                     sb.AppendLine("  if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) { $srcRoot = $entries[0].FullName }");
@@ -704,13 +742,13 @@ namespace OpenPixel.Services
                 sb.AppendLine($"  Start-Process -FilePath '{escExe}' -WorkingDirectory '{escAppDir}'");
                 sb.AppendLine("}");
                 // Keep the downloaded installer so a rollback to this version is instant.
-                sb.AppendLine($"if (Test-Path '{Path.Combine(stageDir, "extracted").Replace("'", "''")}') {{ Remove-Item '{Path.Combine(stageDir, "extracted").Replace("'", "''")}' -Recurse -Force -ErrorAction SilentlyContinue }}");
+                sb.AppendLine($"if (Test-Path -LiteralPath '{Path.Combine(stageDir, "extracted").Replace("'", "''")}') {{ Remove-Item -LiteralPath '{Path.Combine(stageDir, "extracted").Replace("'", "''")}' -Recurse -Force -ErrorAction SilentlyContinue }}");
 
                 File.WriteAllText(scriptPath, sb.ToString(), Encoding.UTF8);
 
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = "powershell.exe",
+                    FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                     Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
                     UseShellExecute = false,
                     CreateNoWindow = true,
