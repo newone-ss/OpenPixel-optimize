@@ -591,47 +591,38 @@ half4 main(float2 fragCoord) {
         {
             if (bmp == null || radius < 1) return;
             int w = bmp.Width, h = bmp.Height, stride = bmp.RowBytes;
-            if (w < 2 || h < 2 || stride <= 0) return;
-            byte[] src = new byte[stride * h];
-            byte[] tmp = new byte[src.Length];
-            Marshal.Copy(bmp.GetPixels(), src, 0, src.Length);
-            int win = radius * 2 + 1;
+            if (w < 2 || h < 2 || bmp.BytesPerPixel != 4 || stride < 4 * w) return;
+            Span<byte> pixels = bmp.GetPixelSpan();
+            if (pixels.IsEmpty) return;
 
-            for (int y = 0; y < h; ++y)
+            // Finish each row before the vertical pass. Only one channel of one
+            // line needs scratch storage, even for a full-resolution backdrop.
+            int longest = Math.Max(w, h);
+            Span<byte> line = longest <= 4096 ? stackalloc byte[longest] : new byte[longest];
+            for (int y = 0; y < h; y++)
+                BlurLine(pixels.Slice(y * stride), line, w, 4, radius);
+            for (int x = 0; x < w; x++)
+                BlurLine(pixels.Slice(x * 4), line, h, stride, radius);
+            GC.KeepAlive(bmp);
+        }
+
+        private static void BlurLine(Span<byte> pixels, Span<byte> line, int count, int step, int radius)
+        {
+            int window = 2 * radius + 1;
+            for (int channel = 0; channel < 4; channel++)
             {
-                int row = y * stride;
-                for (int ch = 0; ch < 4; ++ch)
+                for (int i = 0; i < count; i++)
+                    line[i] = pixels[i * step + channel];
+
+                int sum = 0;
+                for (int i = -radius; i <= radius; i++)
+                    sum += line[Math.Clamp(i, 0, count - 1)];
+                for (int i = 0; i < count; i++)
                 {
-                    int sum = 0;
-                    for (int k = -radius; k <= radius; ++k)
-                        sum += src[row + Math.Clamp(k, 0, w - 1) * 4 + ch];
-                    for (int x = 0; x < w; ++x)
-                    {
-                        tmp[row + x * 4 + ch] = (byte)(sum / win);
-                        sum += src[row + Math.Clamp(x + radius + 1, 0, w - 1) * 4 + ch]
-                             - src[row + Math.Clamp(x - radius, 0, w - 1) * 4 + ch];
-                    }
+                    pixels[i * step + channel] = (byte)(sum / window);
+                    sum += line[Math.Min(i + radius + 1, count - 1)] - line[Math.Max(i - radius, 0)];
                 }
             }
-
-            for (int x = 0; x < w; ++x)
-            {
-                int col = x * 4;
-                for (int ch = 0; ch < 4; ++ch)
-                {
-                    int sum = 0;
-                    for (int k = -radius; k <= radius; ++k)
-                        sum += tmp[Math.Clamp(k, 0, h - 1) * stride + col + ch];
-                    for (int y = 0; y < h; ++y)
-                    {
-                        src[y * stride + col + ch] = (byte)(sum / win);
-                        sum += tmp[Math.Clamp(y + radius + 1, 0, h - 1) * stride + col + ch]
-                             - tmp[Math.Clamp(y - radius, 0, h - 1) * stride + col + ch];
-                    }
-                }
-            }
-
-            Marshal.Copy(src, 0, bmp.GetPixels(), src.Length);
         }
 
         private SKSurface EnsureBlurSurface(SKImageInfo info)

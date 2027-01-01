@@ -44,6 +44,7 @@ namespace OpenPixel.Rendering
         {
             public Bitmap Bmp;
             public Rectangle Bounds;
+            public Rectangle WindowBounds;
             public long TakenMs;
         }
 
@@ -62,7 +63,6 @@ namespace OpenPixel.Rendering
         private readonly Dictionary<IntPtr, WindowShot> _regionShots = new();
         private readonly HashSet<IntPtr> _regionShotBusy = new();
         private readonly Dictionary<IntPtr, long> _regionShotStarted = new();
-        private readonly List<KeyValuePair<Bitmap, long>> _regionRetired = new();
 
         // Cost numbers, also read by `--glass-region-test`.
         public static long RegionWindowCaptures;
@@ -236,7 +236,6 @@ namespace OpenPixel.Rendering
         private bool CompositeWindowsToCapBits(Rectangle targetRect, List<RegionWindow> windows, int capW, int capH)
         {
             long t0 = Stopwatch.GetTimestamp();
-            DisposeRetiredShots();
 
             var plan = BuildRegionPlan(targetRect, windows);
             if (plan.Count == 0) return true;
@@ -250,52 +249,36 @@ namespace OpenPixel.Rendering
             var needed = new HashSet<int>();
             foreach (var (idx, _) in plan) needed.Add(idx);
 
-            var shots = new WindowShot[windows.Count];
-            lock (_regionLock)
-            {
-                foreach (int idx in needed)
-                {
-                    shots[idx] = _regionShots.TryGetValue(windows[idx].Hwnd, out var shot) ? shot : null;
-                    if (shots[idx] == null || shots[idx].Bmp == null) anyWindowWithoutShot = true;
-                }
-            }
-
             foreach (int idx in needed)
             {
-                var shot = shots[idx];
-                if (shot == null || shot.Bmp == null ||
-                    shot.Bounds != windows[idx].Bounds ||
-                    now - shot.TakenMs >= ShotMaxAgeMs || _forceFreshThisCap)
+                var window = windows[idx];
+                lock (_regionLock)
                 {
-                    KickRegionCapture(windows[idx].Hwnd, windows[idx].Bounds, targetRect);
+                    if (!_regionShots.TryGetValue(window.Hwnd, out var shot))
+                        anyWindowWithoutShot = true;
+                    else if (shot.Bmp == null && shot.WindowBounds == window.Bounds &&
+                        now - shot.TakenMs < ShotMaxAgeMs)
+                        continue;
+                    else if (shot.Bmp != null && shot.WindowBounds == window.Bounds &&
+                        shot.Bounds.Contains(Rectangle.Intersect(targetRect, window.Bounds)) &&
+                        now - shot.TakenMs < ShotMaxAgeMs && !_forceFreshThisCap)
+                        continue;
                 }
+                KickRegionCapture(window.Hwnd, window.Bounds, targetRect);
             }
 
             if (anyWindowWithoutShot)
             {
                 long until = Environment.TickCount64 + ShotWaitMs;
-                while (Environment.TickCount64 < until)
-                {
-                    bool stillMissing;
-                    lock (_regionLock)
-                    {
-                        stillMissing = false;
-                        foreach (int idx in needed)
-                        {
-                            if (!_regionShots.TryGetValue(windows[idx].Hwnd, out var s) || s == null || s.Bmp == null)
-                            {
-                                stillMissing = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!stillMissing) break;
-                    Thread.Sleep(4);
-                }
                 lock (_regionLock)
                 {
-                    foreach (int idx in needed)
-                        shots[idx] = _regionShots.TryGetValue(windows[idx].Hwnd, out var s) ? s : null;
+                    while (true)
+                    {
+                        int remaining = (int)(until - Environment.TickCount64);
+                        if (remaining <= 0 || !needed.Any(idx =>
+                            !_regionShots.ContainsKey(windows[idx].Hwnd) && _regionShotBusy.Contains(windows[idx].Hwnd))) break;
+                        Monitor.Wait(_regionLock, remaining);
+                    }
                 }
             }
 
@@ -303,10 +286,11 @@ namespace OpenPixel.Rendering
             {
                 g.InterpolationMode = InterpolationMode.Bilinear;
                 g.PixelOffsetMode = PixelOffsetMode.Half;
+                // Hold the bitmap only while drawing. Capture workers can then dispose replacements immediately.
+                lock (_regionLock)
                 foreach (var (idx, visible) in plan)
                 {
-                    var shot = shots[idx];
-                    if (shot == null || shot.Bmp == null)
+                    if (!_regionShots.TryGetValue(windows[idx].Hwnd, out var shot) || shot.Bmp == null)
                     {
                         // No picture for this window yet: the wallpaper, or the
                         // window under it, stays for this area only. Never a
@@ -480,12 +464,19 @@ namespace OpenPixel.Rendering
             finally { Win32Layered.ReleaseDC(IntPtr.Zero, srcDc); }
         }
 
+        internal static Rectangle CaptureArea(Rectangle bounds, Rectangle focus) =>
+            Rectangle.Intersect(bounds, Rectangle.Inflate(focus, 32, 32));
+
+        private bool _regionDisposed;
         private void KickRegionCapture(IntPtr hwnd, Rectangle bounds, Rectangle focus)
         {
             // Nothing may start a capture while the backdrop is frozen: the island
             // is still, so the picture it already has is the one it wants. A
             // PrintWindow of a browser costs about 250 ms of CPU.
             if (BackdropFrozen) return;
+            Rectangle area = CaptureArea(bounds, focus);
+            if (area.Width <= 0 || area.Height <= 0) return;
+            long startedAt = Environment.TickCount64;
             lock (_regionLock)
             {
                 if (_regionShotBusy.Contains(hwnd))
@@ -494,11 +485,12 @@ namespace OpenPixel.Rendering
                         Environment.TickCount64 - started <= ShotStuckMs) return;
                 }
                 _regionShotBusy.Add(hwnd);
-                _regionShotStarted[hwnd] = Environment.TickCount64;
+                _regionShotStarted[hwnd] = startedAt;
             }
 
-            int capW = Math.Clamp(bounds.Width, 16, 3840);
-            int capH = Math.Clamp(bounds.Height, 16, 2160);
+            // PrintWindow expects window coordinates. Retain only the visible crop.
+            int capW = Math.Clamp(area.Right - bounds.Left, 16, 3840);
+            int capH = Math.Clamp(area.Bottom - bounds.Top, 16, 2160);
             Task.Run(() =>
             {
                 Bitmap compact = null;
@@ -513,31 +505,25 @@ namespace OpenPixel.Rendering
                         {
                             IntPtr wHdc = wg.GetHdc();
                             try
-                                {
-                                    // Only the strip that the glass shows has to be painted. A full-window
-                                    // PrintWindow of a browser costs about 250 ms of CPU; the 600x400 piece
-                                    // under the island costs a small part of that.
-                                    int pad = 32;
-                                    int fx = Math.Max(0, focus.Left - bounds.Left - pad);
-                                    int fy = Math.Max(0, focus.Top - bounds.Top - pad);
-                                    int fr = Math.Min(capW, Math.Max(fx + 1, focus.Right - bounds.Left + pad));
-                                    int fb = Math.Min(capH, Math.Max(fy + 1, focus.Bottom - bounds.Top + pad));
-                                    if (fr - fx < capW || fb - fy < capH) IntersectClipRect(wHdc, fx, fy, fr, fb);
-                                    printed = PrintWindow(hwnd, wHdc, 0x00000002); // PW_RENDERFULLCONTENT
-                                } // PW_RENDERFULLCONTENT
+                            {
+                                IntersectClipRect(wHdc, area.X - bounds.X, area.Y - bounds.Y, capW, capH);
+                                printed = PrintWindow(hwnd, wHdc, 0x00000002);
+                            }
                             finally { wg.ReleaseHdc(wHdc); }
                         }
                         if (!printed) return;
 
                         // Downscale at once: the glass is blurred anyway, so a
                         // 4K window costs 2 MB here instead of 33 MB.
-                        float scale = MathF.Min(1.0f, MathF.Min(960.0f / capW, 540.0f / capH));
-                        int dw = Math.Max(16, (int)MathF.Round(capW * scale));
-                        int dh = Math.Max(16, (int)MathF.Round(capH * scale));
+                        float scale = MathF.Min(1, MathF.Min(960f / area.Width, 540f / area.Height));
+                        int dw = Math.Max(1, (int)MathF.Round(area.Width * scale));
+                        int dh = Math.Max(1, (int)MathF.Round(area.Height * scale));
                         compact = new Bitmap(dw, dh, PixelFormat.Format32bppPArgb);
                         using var dg = Graphics.FromImage(compact);
                         dg.InterpolationMode = InterpolationMode.Bilinear;
-                        dg.DrawImage(raw, 0, 0, dw, dh);
+                        dg.DrawImage(raw, new Rectangle(0, 0, dw, dh),
+                            new Rectangle(area.Left - bounds.Left, area.Top - bounds.Top, area.Width, area.Height),
+                            GraphicsUnit.Pixel);
                         // A D3D/Vulkan or protected window often answers PrintWindow
                         // with a flat white bitmap. That is a failed capture, not the
                         // window: keep the last good picture instead.
@@ -553,16 +539,18 @@ namespace OpenPixel.Rendering
                     Bitmap retire = null;
                     lock (_regionLock)
                     {
+                        if (_regionDisposed || !_regionShotStarted.TryGetValue(hwnd, out var current) || current != startedAt) return;
                         if (_regionShots.TryGetValue(hwnd, out var old) && old != null) retire = old.Bmp;
                         _regionShots[hwnd] = new WindowShot
                         {
                             Bmp = compact,
-                            Bounds = bounds,
+                            Bounds = area,
+                            WindowBounds = bounds,
                             TakenMs = Environment.TickCount64
                         };
                         compact = null;
-                        if (retire != null) _regionRetired.Add(new KeyValuePair<Bitmap, long>(retire, Environment.TickCount64));
                     }
+                    retire?.Dispose();
 
                     Interlocked.Increment(ref RegionWindowCaptures);
                     try { WindowsSystemHooks.RequestUiWake(); } catch { }
@@ -571,7 +559,18 @@ namespace OpenPixel.Rendering
                 finally
                 {
                     compact?.Dispose();
-                    lock (_regionLock) _regionShotBusy.Remove(hwnd);
+                    lock (_regionLock)
+                    {
+                        if (_regionShotStarted.TryGetValue(hwnd, out var current) && current == startedAt)
+                        {
+                            // A window that declined capture should not be asked again on every animation frame.
+                            if (!_regionDisposed && (!_regionShots.TryGetValue(hwnd, out var shot) || shot.Bmp == null))
+                                _regionShots[hwnd] = new WindowShot { WindowBounds = bounds, TakenMs = Environment.TickCount64 };
+                            _regionShotStarted.Remove(hwnd);
+                            _regionShotBusy.Remove(hwnd);
+                        }
+                        Monitor.PulseAll(_regionLock);
+                    }
                     RegionCaptureMs += Environment.TickCount64 - captureStart;
                 }
             });
@@ -610,31 +609,7 @@ namespace OpenPixel.Rendering
             if (gone == null) return;
             foreach (var hwnd in gone)
             {
-                if (_regionShots[hwnd] != null && _regionShots[hwnd].Bmp != null)
-                    _regionRetired.Add(new KeyValuePair<Bitmap, long>(_regionShots[hwnd].Bmp, Environment.TickCount64));
-                _regionShots.Remove(hwnd);
-            }
-        }
-
-        // A bitmap is retired here instead of being disposed at once, because a
-        // composite may still be drawing it on the UI thread.
-        private void DisposeRetiredShots()
-        {
-            List<KeyValuePair<Bitmap, long>> dead = null;
-            lock (_regionLock)
-            {
-                long now = Environment.TickCount64;
-                for (int i = _regionRetired.Count - 1; i >= 0; --i)
-                {
-                    if (now - _regionRetired[i].Value < 2000) continue;
-                    (dead ??= new List<KeyValuePair<Bitmap, long>>()).Add(_regionRetired[i]);
-                    _regionRetired.RemoveAt(i);
-                }
-            }
-            if (dead == null) return;
-            foreach (var d in dead)
-            {
-                try { d.Key?.Dispose(); } catch { }
+                if (_regionShots.Remove(hwnd, out var shot)) shot.Bmp?.Dispose();
             }
         }
 
@@ -644,10 +619,9 @@ namespace OpenPixel.Rendering
             {
                 try { _screenCopyBmp?.Dispose(); } catch { }
                 _screenCopyBmp = null;
+                _regionDisposed = true;
                 foreach (var shot in _regionShots.Values) { try { shot?.Bmp?.Dispose(); } catch { } }
                 _regionShots.Clear();
-                foreach (var d in _regionRetired) { try { d.Key?.Dispose(); } catch { } }
-                _regionRetired.Clear();
             }
         }
 
