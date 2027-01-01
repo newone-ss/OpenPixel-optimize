@@ -37,6 +37,34 @@ namespace OpenPixel.Core
         public List<WidgetPinRecord> PinnedWidgets { get; set; } = new();
     }
 
+    public sealed class DeckPermissions
+    {
+        public bool ClipboardHistory { get; set; }
+        public bool Shelf { get; set; } = true;
+        public bool Input { get; set; } = true;
+        public bool Apps { get; set; } = true;
+        public bool Power { get; set; } = true;
+        public bool ManageDevices { get; set; }
+
+        internal bool Allows(string path, string command) => path.ToLowerInvariant() switch
+        {
+            "/deck/shelf/file" => Shelf,
+            "/deck/app" => Apps,
+            "/deck/power" or "/deck/wake" => Power,
+            "/deck/pad" or "/deck/mode" or "/deck/clipboard" or "/ios/api/pad" => Input,
+            "/ios/api/action" => command switch
+            {
+                "launch_app" or "add_app" => Apps,
+                "power_lock" or "power_sleep" or "power_restart" or "power_shutdown" or
+                    "power_abort" or "clean_ram" or "clean_storage" => Power,
+                "ping" or "playpause" or "prev" or "next" or "seek" or "mute_out" or
+                    "vol" or "test_audio" or "todo_toggle" or "todo_add" => true,
+                _ => Input
+            },
+            _ => true
+        };
+    }
+
     public sealed class AppSettings
     {
         // Bumped when defaults must be re-applied to an existing settings.json.
@@ -59,7 +87,7 @@ namespace OpenPixel.Core
         // Last version that started, so Settings can offer a one-click rollback.
         public string LastRunVersion { get; set; } = "";
         public string PreviousVersion { get; set; } = "";
-        public bool LaunchAtStartup { get; set; } = true;
+        public bool LaunchAtStartup { get; set; } = false;
         // Display language: "en" (default) or "ru". A legacy "system" value reads as English.
         public string Language { get; set; } = "en";
         public bool SlimStripUnderMaximized { get; set; } = true;
@@ -217,6 +245,12 @@ namespace OpenPixel.Core
 
         // 9. Tools (PC Deck, Bottom Notch Taskbar, Live Video Wallpaper, Shelf, API)
         public bool PcDeckEnabled { get; set; } = false; // OFF BY DEFAULT
+        public DeckPermissions DeckDefaults { get; set; } = new();
+        public Dictionary<string, DeckPermissions> DeckDevices { get; set; } = new();
+        internal DeckPermissions PermissionsFor(string id) =>
+            id != null && DeckDevices?.TryGetValue(id, out var access) == true && access != null
+                ? access : DeckDefaults ?? new DeckPermissions();
+        public string DeckCertificateThumbprint { get; set; } = "";
         public int PcDeckPort { get; set; } = 47824;
         public int PcDeckTlsPort { get; set; } = 47825;
         public float DeckPointerSpeed { get; set; } = 1.0f;
@@ -263,6 +297,11 @@ namespace OpenPixel.Core
         public bool LoopbackApiEnabled { get; set; } = true;
         public int LoopbackApiPort { get; set; } = 47823;
         public List<LauncherSlotConfig> LauncherSlots { get; set; } = new();
+        public bool MonitorCodingSessions { get; set; }
+        public bool ShowPromptPreviews { get; set; }
+        public bool AllowUsageBalanceQueries { get; set; }
+        public bool AllowWeatherLocationLookup { get; set; } = true;
+        public List<string> UsageSources { get; set; } = new() { "Codex", "Claude", "Gemini", "Freebuff" };
         public List<string> CustomCodingAgents { get; set; } = new();
 
         // 10. Built-in tools (Terminal, GitHub, AI chat/usage, Discord, conversion, wallpapers)
@@ -503,7 +542,7 @@ namespace OpenPixel.Core
         // menu leaves this false so the resting pill stays slim.
         public bool IsDesktopForeground = true;
         public int ClipboardScrollOffset = 0;
-        public bool SendToPhoneIncludeClipboard = true;
+        public bool SendToPhoneIncludeClipboard = false;
         public bool IsGameCursorShowing = true; // False when mouse is locked/hidden for aiming in a game!
         public string ActiveFullscreenApp = "";
 
@@ -550,6 +589,35 @@ namespace OpenPixel.Core
         public long HoveredHitSinceMs = 0;
         public RectangleF HoveredHitRect = RectangleF.Empty;
 
+        // Keep the sampling rules with the view state, including detached widgets.
+        internal (bool Gpu, bool Network) VisibleCounters()
+        {
+            bool stats = IslandOpen && (ActivePanel == PanelId.Widgets || ShownPanel == PanelId.Widgets);
+            bool network = stats;
+            foreach (var pin in Settings.PinnedWidgets)
+            {
+                if (pin == null) continue;
+                if (pin.Type == (int)WidgetType.PcStats) return (true, true);
+                if (pin.Type == (int)WidgetType.NetSpeed) network = true;
+            }
+            return (stats || (IsFullscreenGameActive && Settings.GameStripShowGpu), network);
+        }
+
+        internal bool IslandWeatherVisible()
+        {
+            if (!IslandOpen) return Settings.RestingMode == RestingInfoMode.Weather;
+            if (ShownPanel != PanelId.Widgets) return false;
+            if (!string.IsNullOrEmpty(ActivePinnedWidgetId)) return ActivePinnedWidgetId == "weather";
+            var widgets = Settings.IslandWidgets;
+            if (Settings.WidgetsTabbedMode)
+            {
+                int count = widgets is { Count: > 0 } ? Math.Min(6, widgets.Count) : 4;
+                int index = Math.Clamp(Settings.ActiveWidgetTabIndex, 0, count - 1);
+                return widgets is { Count: > 0 } ? widgets[index] == "weather" : index == 2;
+            }
+            return widgets == null || widgets.Count == 0 || widgets.IndexOf("weather", 0, Math.Min(4, widgets.Count)) >= 0;
+        }
+
         public void SelectPanel(PanelId pid)
         {
             ActivePinnedWidgetId = "";
@@ -570,6 +638,28 @@ namespace OpenPixel.Core
                 // Smooth spring crossfade + card width/height resize transition between tabs
                 PanelSpring.SetTarget(0.0f, false);
             }
+        }
+
+        internal bool StepPanelTransition(float dt, float speed, out bool swapped)
+        {
+            bool moving = PanelSpring.Step(dt, in SpringPresets.Panel, speed, Settings.ReduceMotion);
+            swapped = ActivePanel != ShownPanel && PanelSpring.Value < 18.0f;
+            if (!swapped) return moving;
+
+            ShownPanel = ActivePanel;
+            float targetW = ShownPanel switch
+            {
+                PanelId.Terminal => DipMetrics.CardWTerminal,
+                PanelId.GitHub => DipMetrics.CardWGitHub,
+                PanelId.Music when ShowLyricsInIsland => 560.0f,
+                _ => 492.0f
+            };
+            float targetH = ThemeSpec.GetExpandedHeight(ShownPanel)
+                          + (ShownPanel == PanelId.Music && ShowLyricsInIsland ? 140.0f : 0.0f);
+            CardWidthSpring.SetTarget(targetW, Settings.ReduceMotion);
+            CardHeightSpring.SetTarget(targetH, Settings.ReduceMotion);
+            PanelSpring.SetTarget(100.0f, Settings.ReduceMotion);
+            return true;
         }
 
         public void SelectPinnedWidget(string widgetId)
@@ -771,7 +861,7 @@ namespace OpenPixel.Core
         public string SendToPhoneUrl = "";
 
         // PC Deck Security & Certificate Pinning
-        public bool IsNetworkPrivate = true;
+        public bool IsNetworkPrivate = false;
         public string LocalPrivateIp = "127.0.0.1";
         public string LocalMacAddress = "00:00:00:00:00:00";
         public string PcCertFingerprint = "";
@@ -783,7 +873,17 @@ namespace OpenPixel.Core
     {
         public static long GetTickMs() => Environment.TickCount64;
 
+        private static readonly Lazy<string> AppDataDirectory = new(ResolveAppDataDirectory);
+
+        internal static string TestDataDirectory { get; set; }
         public static string GetAppDataDirectory()
+        {
+            string directory = TestDataDirectory ?? AppDataDirectory.Value;
+            if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+            return directory;
+        }
+
+        private static string ResolveAppDataDirectory()
         {
             try
             {
@@ -792,7 +892,7 @@ namespace OpenPixel.Core
                 {
                     string dir = Path.Combine(localAppData, "OpenPixel");
                     Directory.CreateDirectory(dir);
-                    string probe = Path.Combine(dir, ".write_probe");
+                    string probe = Path.Combine(dir, Path.GetRandomFileName());
                     File.WriteAllText(probe, "ok");
                     File.Delete(probe);
                     return dir;
@@ -1079,7 +1179,7 @@ namespace OpenPixel.Core
                 }
 
                 string json = JsonSerializer.Serialize(pins, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(tmpPath, json);
+                File.WriteAllBytes(tmpPath, PrivateFiles.Protect(System.Text.Encoding.UTF8.GetBytes(json), "pins"));
                 File.Move(tmpPath, finalPath, overwrite: true);
                 _lastPinnedDigest = ComputePinnedDigest(pins);
                 return true;
@@ -1093,7 +1193,7 @@ namespace OpenPixel.Core
             {
                 string path = GetClipboardPinsPath();
                 if (!File.Exists(path)) { _clipboardPinsLoadFailed = false; return false; }
-                string json = File.ReadAllText(path);
+                string json = PrivateFiles.ReadPins(path, out bool legacy);
                 if (string.IsNullOrWhiteSpace(json)) { _clipboardPinsLoadFailed = false; return false; }
                 var loaded = JsonSerializer.Deserialize<List<ClipboardEntry>>(json);
                 if (loaded == null)
@@ -1128,6 +1228,7 @@ namespace OpenPixel.Core
                     _lastPinnedDigest = ComputePinnedDigest(state.ClipboardHistory.FindAll(e => e != null && (e.IsPinned || e.Category == ClipboardCategory.Snippets)));
                     _clipboardPinsLoadFailed = false;
                 }
+                if (legacy) SaveClipboardPinsAtomic(state);
                 return true;
             }
             catch (Exception ex)
@@ -1142,6 +1243,14 @@ namespace OpenPixel.Core
         {
             try
             {
+                if (string.IsNullOrEmpty(message)) return;
+                if (message.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+                    message.Contains("Bearer ", StringComparison.OrdinalIgnoreCase) ||
+                    message.Contains("pin=", StringComparison.OrdinalIgnoreCase) ||
+                    message.Contains("share=", StringComparison.OrdinalIgnoreCase)) return;
+                string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (profile.Length > 0) message = message.Replace(profile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+                message = message.Replace('\r', ' ').Replace('\n', ' ');
                 File.AppendAllText(GetDiagnosticLogPath(),
                     $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}\n");
             }

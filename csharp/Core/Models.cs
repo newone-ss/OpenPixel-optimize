@@ -589,6 +589,9 @@ namespace OpenPixel.Core
         public string IpAddress { get; set; } = "";
         public string KeyFingerprint { get; set; } = "";
         public string AuthToken { get; set; } = "";
+        [JsonIgnore] internal string DownloadKey = "";
+        [JsonIgnore] internal long DownloadUntil;
+        public string OtpShortcutKey { get; set; } = "";
         public long PairedAtMs { get; set; }
         [JsonIgnore] public long LastSeenMs { get; set; } = 0;
     }

@@ -42,6 +42,9 @@ OpenPixelData/
 !.env.example
 settings.json
 paired_devices.json
+paired_deck_devices.json
+clipboard_pins.json
+clipboard_images/
 local.properties
 *.secret
 *.token
