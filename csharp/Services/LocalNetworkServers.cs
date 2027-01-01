@@ -26,7 +26,7 @@ namespace OpenPixel.Services
     // ========================================================================
     // Local Network Servers (Windows PC Side)
     // 1. Loopback Scripting API (http://127.0.0.1:47823/notify, /tile, /agent)
-    // 2. PC Deck Encrypted TLS/HTTPS Server (Port 47825) + HTTP/Probe (47824)
+    // 2. PC Deck Encrypted TLS/HTTPS Server (Port 47825)
     //    - Off by default until turned on in Deck tab / Settings
     //    - Restricted strictly to Private Wi-Fi networks (disabled on Public)
     //    - Self-signed X.509 RSA-2048 cert pinned by SHA-256 fingerprint on Android
@@ -45,7 +45,6 @@ namespace OpenPixel.Services
 #nullable restore
 
         private static TcpListener _loopbackListener;
-        private static TcpListener _deckHttpListener;
         private static TcpListener _deckTlsListener;
         private static UdpClient _udpDiscovery;
 
@@ -84,42 +83,56 @@ namespace OpenPixel.Services
                 if (_pcCert != null) return _pcCert;
                 try
                 {
-                string certPath = Path.Combine(ConfigManager.GetAppDataDirectory(), "openpixel_deck.pfx");
-                if (File.Exists(certPath))
-                {
-                    try
+                    // Windows Schannel needs a user key container for server authentication.
+                    // Omit PersistKeySet so disposing the certificate releases the imported key.
+                    string thumbprint = state.Settings.DeckCertificateThumbprint;
+                    if (!string.IsNullOrWhiteSpace(thumbprint))
                     {
-                        _pcCert = X509CertificateLoader.LoadPkcs12FromFile(
-                            certPath,
-                            "openpixel-local",
-                            X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
+                        using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+                        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+                        _pcCert = store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, validOnly: true)
+                            .OfType<X509Certificate2>().FirstOrDefault(c => c.HasPrivateKey);
+                        if (_pcCert == null) return null;
                     }
-                    catch
+                    else
                     {
-                        // A truncated/corrupt PFX used to disable the deck forever.
-                        // Drop it and mint a fresh identity below.
-                        try { File.Delete(certPath); } catch { }
-                        _pcCert = null;
+                        string certPath = Path.Combine(ConfigManager.GetAppDataDirectory(), "openpixel_deck.pfx");
+                        if (File.Exists(certPath))
+                        {
+                            try
+                            {
+                                _pcCert = X509CertificateLoader.LoadPkcs12(
+                                    PrivateFiles.Unprotect(File.ReadAllBytes(certPath), "deck-key"), null,
+                                    X509KeyStorageFlags.UserKeySet);
+                            }
+                            catch
+                            {
+                                // A truncated/corrupt PFX used to disable the deck forever.
+                                // Drop it and mint a fresh identity below.
+                                try { File.Delete(certPath); } catch { }
+                                _pcCert = null;
+                            }
+                        }
+
+                        if (_pcCert == null)
+                        {
+                            using RSA rsa = RSA.Create(2048);
+                            var req = new CertificateRequest($"CN={Environment.MachineName}.openpixel.local", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                            req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+                            var names = new SubjectAlternativeNameBuilder();
+                            names.AddDnsName($"{Environment.MachineName}.openpixel.local");
+                            if (IPAddress.TryParse(state.LocalPrivateIp, out var localIp)) names.AddIpAddress(localIp);
+                            req.CertificateExtensions.Add(names.Build());
+                            using X509Certificate2 ephemeral = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(5));
+                            byte[] pfxBytes = ephemeral.Export(X509ContentType.Pfx);
+                            File.WriteAllBytes(certPath, PrivateFiles.Protect(pfxBytes, "deck-key"));
+                            _pcCert = X509CertificateLoader.LoadPkcs12(pfxBytes, null, X509KeyStorageFlags.UserKeySet);
+                        }
+
                     }
-                }
-
-                if (_pcCert == null)
-                {
-                    using RSA rsa = RSA.Create(2048);
-                    var req = new CertificateRequest($"CN={Environment.MachineName}.openpixel.local", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                    req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
-                    using X509Certificate2 ephemeral = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(5));
-                    byte[] pfxBytes = ephemeral.Export(X509ContentType.Pfx, "openpixel-local");
-                    File.WriteAllBytes(certPath, pfxBytes);
-                    _pcCert = X509CertificateLoader.LoadPkcs12(
-                        pfxBytes,
-                        "openpixel-local",
-                        X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
-                }
-
-                byte[] hash = SHA256.HashData(_pcCert.RawData);
-                string fp = Convert.ToHexString(hash).ToLowerInvariant();
-                                    lock (state.SyncRoot)
+                    byte[] hash = SHA256.HashData(_pcCert.RawData);
+                    string fp = Convert.ToHexString(hash).ToLowerInvariant();
+                    lock (state.SyncRoot)
                     {
                         state.PcCertFingerprint = fp;
                     }
@@ -259,9 +272,7 @@ namespace OpenPixel.Services
             }
 
             Volatile.Write(ref _lastNetRefreshTickMs, Environment.TickCount64);
-            // Allow any RFC1918 home/private LAN IP even if Windows defaulted the Wi-Fi profile to "Public"
-            // or a virtual adapter (WSL/VPN/Docker) exists — TLS cert pinning + 6-digit pairing + PC Allow prompt still protect every connection.
-            bool isPrivate = isRfc1918Private;
+            bool isPrivate = isRfc1918Private && nlmPrivateOk;
             lock (state.SyncRoot)
             {
                 state.LocalPrivateIp = bestIp;
@@ -269,12 +280,10 @@ namespace OpenPixel.Services
                 state.IsNetworkPrivate = isPrivate;
             }
 
-            // A public profile does not rewrite the user's toggle; every deck
-            // request is already gated on IsNetworkPrivate and answers 403.
             return isPrivate;
         }
 
-        private static void RefreshNetworkStateIfStale(GlobalAppState state)
+        internal static void RefreshNetworkStateIfStale(GlobalAppState state)
         {
             long now = Environment.TickCount64;
             long prev = Volatile.Read(ref _lastNetRefreshTickMs);
@@ -288,9 +297,9 @@ namespace OpenPixel.Services
         {
             int code = RandomNumberGenerator.GetInt32(100000, 1000000);
             string codeStr = code.ToString();
-            Interlocked.Exchange(ref _failedPairAttempts, 0);
             lock (state.SyncRoot)
             {
+                _failedPairAttempts = 0;
                 state.ActivePairingCode = codeStr;
                 state.PairingCodeExpireMs = ConfigManager.GetTickMs() + 2 * 60 * 1000;
             }
@@ -301,19 +310,59 @@ namespace OpenPixel.Services
         // phone, so it carries the published Android build instead of a custom
         // scheme (a camera app cannot open openpixel-deck://) or the shelf page.
         public const string AndroidAppDownloadUrl =
-            "https://github.com/JustNightt/OpenPixel/releases/latest/download/main.apk";
+            "https://github.com/" + AppVersion.UpdateRepository + "/releases/latest/download/main.apk";
+
+        private static readonly System.Threading.Timer _refresh = new(_ => {
+            var state = _activeState;
+            if (_running && state != null)
+            {
+                try { ApplyDeckEnabled(state); }
+                catch (Exception ex) { ConfigManager.LogDiagnostic("Deck refresh: " + ex.Message); }
+            }
+        });
+        private static long _shareUntil;
+        private static string _shareKey = "";
+
+        public static void SetShelfSharing(GlobalAppState state, bool open)
+        {
+            lock (state.SyncRoot)
+            {
+                state.SendToPhoneQrActive = open;
+                state.SendToPhoneIncludeClipboard = false;
+                _shareKey = open ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) : "";
+                _shareUntil = open ? Environment.TickCount64 + 300_000 : 0;
+            }
+            if (_running) ApplyDeckEnabled(state);
+        }
+
+        private static bool Sharing(GlobalAppState state) =>
+            state.SendToPhoneQrActive && Environment.TickCount64 < _shareUntil && _shareKey.Length != 0;
 
         public static string BuildShelfShareUrl(GlobalAppState state)
         {
-            if (state == null) return "http://127.0.0.1:47824/shelf";
-            RefreshNetworkStateIfStale(state);
+            lock (state.SyncRoot)
+                return $"https://{state.LocalPrivateIp}:{state.Settings.PcDeckTlsPort}/shelf?share={_shareKey}";
+        }
+
+        internal static bool ConsumeCode(GlobalAppState state, string code)
+        {
             lock (state.SyncRoot)
             {
-                string ip = string.IsNullOrWhiteSpace(state.LocalPrivateIp) ? "127.0.0.1" : state.LocalPrivateIp;
-                int port = state.Settings.PcDeckPort > 0 ? state.Settings.PcDeckPort : 47824;
-                return $"http://{ip}:{port}/shelf";
+                if (!state.Settings.PcDeckEnabled || !state.IsNetworkPrivate ||
+                    string.IsNullOrEmpty(state.ActivePairingCode)) return false;
+                bool ok = ConfigManager.GetTickMs() <= state.PairingCodeExpireMs && state.ActivePairingCode == code;
+                if (ok || ++_failedPairAttempts >= 5)
+                {
+                    state.ActivePairingCode = "";
+                    state.PairingCodeExpireMs = 0;
+                }
+                return ok;
             }
         }
+
+        internal static bool ApproveIos(string remoteIp) => SkipInteractiveAllowPromptForTest ||
+            (ApprovalHandlerForTest?.Invoke("iPhone", "Web Deck", "iOS", remoteIp)
+                ?? ShowInteractiveApprovalDialog("iPhone", "Web Deck", "iOS", remoteIp));
 
         public static string BuildDeckPairingQrPayload(GlobalAppState state)
         {
@@ -368,11 +417,19 @@ namespace OpenPixel.Services
             try
             {
                 string path = GetPairedDevicesFilePath();
+                lock (state.SyncRoot)
                 lock (_persistFileLock)
                 {
                     if (File.Exists(path))
                     {
-                        string json = File.ReadAllText(path, Encoding.UTF8);
+                        byte[] data = File.ReadAllBytes(path);
+                        // Re-pair after upgrading. Old bearer tokens went over plaintext transports.
+                        if (Encoding.UTF8.GetString(data).TrimStart('\uFEFF', ' ', '\r', '\n', '\t').StartsWith("["))
+                        {
+                            data = PrivateFiles.Protect("[]"u8.ToArray(), "devices");
+                            File.WriteAllBytes(path, data);
+                        }
+                        string json = Encoding.UTF8.GetString(PrivateFiles.Unprotect(data, "devices"));
                         var list = JsonSerializer.Deserialize<List<PairedDeckDevice>>(json);
                         lock (state.SyncRoot)
                         {
@@ -434,22 +491,17 @@ namespace OpenPixel.Services
             if (state == null || SkipInteractiveAllowPromptForTest) return;
             try
             {
-                string json;
-                int count;
-                lock (state.SyncRoot)
-                {
-                    count = state.PairedDeckDevices.Count;
-                    json = JsonSerializer.Serialize(state.PairedDeckDevices, new JsonSerializerOptions { WriteIndented = true });
-                }
-
                 string finalPath = GetPairedDevicesFilePath();
                 string dir = Path.GetDirectoryName(finalPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string tmpPath = finalPath + ".tmp";
 
+                lock (state.SyncRoot)
                 lock (_persistFileLock)
                 {
-                    File.WriteAllText(tmpPath, json, Encoding.UTF8);
+                    int count = state.PairedDeckDevices.Count;
+                    string json = JsonSerializer.Serialize(state.PairedDeckDevices);
+                    File.WriteAllBytes(tmpPath, PrivateFiles.Protect(Encoding.UTF8.GetBytes(json), "devices"));
                     File.Move(tmpPath, finalPath, overwrite: true);
                     _lastPersistedDeviceCount = count;
                     _persistenceActive = true;
@@ -489,7 +541,8 @@ namespace OpenPixel.Services
             if (q.Contains("/convert", StringComparison.OrdinalIgnoreCase))
             {
                 string path = Extract("path");
-                bool valid = !string.IsNullOrWhiteSpace(path) && System.IO.File.Exists(path);
+                bool valid = !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path) &&
+                             !path.StartsWith(@"\\", StringComparison.Ordinal) && File.Exists(path);
                 if (valid) IslandMainForm.ShowConverterForPath(path);
                 outJson = valid
                     ? "{\"ok\":true,\"endpoint\":\"convert\"}"
@@ -576,6 +629,8 @@ namespace OpenPixel.Services
             public string Path = "/";
             public Dictionary<string, string> Params = new(StringComparer.OrdinalIgnoreCase);
             public string BearerToken = "";
+            public string ShareCookie = "";
+            public string DownloadCookie = "";
         }
 
         private static ParsedHttpRequest ParseHttpRequest(string rawRequest)
@@ -636,6 +691,14 @@ namespace OpenPixel.Services
                 {
                     req.BearerToken = hVal.Substring(7).Trim();
                 }
+                else if (hName.Equals("Cookie", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (string cookie in hVal.Split(';', StringSplitOptions.TrimEntries))
+                    {
+                        if (cookie.StartsWith("__Host-shelf=", StringComparison.Ordinal)) req.ShareCookie = cookie[13..];
+                        if (cookie.StartsWith("__Host-deckfile=", StringComparison.Ordinal)) req.DownloadCookie = cookie["__Host-deckfile=".Length..];
+                    }
+                }
                 else if (hName.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
                 {
                     contentType = hVal;
@@ -643,6 +706,7 @@ namespace OpenPixel.Services
             }
 
             ParseFormPairs(queryStr, req.Params);
+            req.Params.Remove("pin");
             if (!string.IsNullOrWhiteSpace(body) &&
                 (contentType.Contains("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) ||
                  (string.IsNullOrEmpty(contentType) && body.Contains('='))))
@@ -788,14 +852,36 @@ namespace OpenPixel.Services
         }
 
         // ====================================================================
-        // Unified PC Deck Protocol Dispatcher (HTTPS TLS + HTTP/Probe + Unit Testable)
+        // PC Deck and temporary shelf requests share the TLS listener.
         // ====================================================================
         public static (string Status, string ContentType, byte[] Body, string ExtraHeaders) ProcessDeckOrShelfRequest(
-            GlobalAppState state, string rawRequest, string remoteIp)
+            GlobalAppState state, string rawRequest, string remoteIp, Stream output = null)
         {
             ParsedHttpRequest req = ParseHttpRequest(rawRequest);
             string path = req.Path;
             string ExtractParam(string key) => req.Params.TryGetValue(key, out string val) ? val : "";
+
+            bool shelf = path.Equals("/shelf", StringComparison.OrdinalIgnoreCase) ||
+                         path.StartsWith("/download/", StringComparison.OrdinalIgnoreCase);
+            lock (state.SyncRoot)
+            {
+                if (!state.IsNetworkPrivate || !(shelf ? Sharing(state) : state.Settings.PcDeckEnabled))
+                    return ("403 Forbidden", "text/plain", Array.Empty<byte>(), "");
+                if (shelf && req.ShareCookie != _shareKey)
+                {
+                    if (path == "/shelf" && ExtractParam("share") == _shareKey)
+                        return ("303 See Other", "text/plain", Array.Empty<byte>(),
+                            $"Location: /shelf\r\nSet-Cookie: __Host-shelf={_shareKey}; Secure; HttpOnly; Path=/; SameSite=Strict; Max-Age=300\r\n");
+                    return ("401 Unauthorized", "text/plain", Array.Empty<byte>(), "");
+                }
+            }
+            req.Params.Remove("tok");
+            if (path.Equals("/ios/api/pair", StringComparison.OrdinalIgnoreCase) && req.Method != "POST")
+                return ("405 Method Not Allowed", "text/plain", Array.Empty<byte>(), "Allow: POST\r\n");
+            if (!string.IsNullOrEmpty(req.BearerToken)) req.Params["tok"] = req.BearerToken;
+
+            if (path.Equals("/deck/pair", StringComparison.OrdinalIgnoreCase) && req.Method != "POST")
+                return ("405 Method Not Allowed", "text/plain", Array.Empty<byte>(), "Allow: POST\r\n");
 
             // 0. Installable iOS / iPadOS Liquid Glass Web App (PWA) at /ios
             if (IosDeckWebApp.TryHandleRequest(state, path, req.Params, remoteIp, out var iosResp))
@@ -883,21 +969,9 @@ namespace OpenPixel.Services
                     string safeAscii = SanitizeAsciiFilename(fName);
                     string utf8Encoded = Uri.EscapeDataString(string.IsNullOrEmpty(fName) ? safeAscii : fName);
                     string disp = $"Content-Disposition: attachment; filename=\"{safeAscii}\"; filename*=UTF-8''{utf8Encoded}\r\n";
-                    return ("200 OK", "application/octet-stream", File.ReadAllBytes(fPath), disp);
+                    return SendFile(output, fPath, disp);
                 }
                 return ("404 Not Found", "text/plain", Encoding.UTF8.GetBytes("File not found"), "");
-            }
-
-            // 2. PC Deck Enforcement: Off by default and disabled on Public networks
-            bool deckActive;
-            lock (state.SyncRoot)
-            {
-                deckActive = state.Settings.PcDeckEnabled && state.IsNetworkPrivate;
-            }
-            if (!deckActive)
-            {
-                return ("403 Forbidden", "application/json",
-                        Encoding.UTF8.GetBytes("{\"error\":\"PC Deck is off or network is Public\"}"), "");
             }
 
             // 3. IP Auto-Rediscovery Probe (/deck/probe)
@@ -928,35 +1002,9 @@ namespace OpenPixel.Services
                 if (string.IsNullOrEmpty(osVer)) osVer = "Android";
                 if (string.IsNullOrEmpty(appVer)) appVer = "1.0.5";
 
-                bool validCode;
-                bool lockedOut = false;
-                lock (state.SyncRoot)
-                {
-                    validCode = !string.IsNullOrEmpty(state.ActivePairingCode) &&
-                                ConfigManager.GetTickMs() <= state.PairingCodeExpireMs &&
-                                state.ActivePairingCode == code;
-                    if (!validCode)
-                    {
-                        int fails = Interlocked.Increment(ref _failedPairAttempts);
-                        if (fails >= 5)
-                        {
-                            state.ActivePairingCode = "";
-                            state.PairingCodeExpireMs = 0;
-                            lockedOut = true;
-                        }
-                    }
-                    else
-                    {
-                        Interlocked.Exchange(ref _failedPairAttempts, 0);
-                    }
-                }
-                if (!validCode)
-                {
-                    string errMsg = lockedOut
-                        ? "{\"paired\":false,\"error\":\"Too many invalid attempts; generate a new code on PC\"}"
-                        : "{\"paired\":false,\"error\":\"Invalid or expired 2-minute code\"}";
-                    return ("401 Unauthorized", "application/json", Encoding.UTF8.GetBytes(errMsg), "");
-                }
+                if (!ConsumeCode(state, code))
+                    return ("401 Unauthorized", "application/json",
+                        Encoding.UTF8.GetBytes("{\"paired\":false,\"error\":\"Invalid or expired pairing code\"}"), "");
 
                 bool allowed;
                 if (SkipInteractiveAllowPromptForTest)
@@ -1004,6 +1052,8 @@ namespace OpenPixel.Services
 
                 lock (state.SyncRoot)
                 {
+                    if (!state.Settings.PcDeckEnabled || !state.IsNetworkPrivate)
+                        return ("403 Forbidden", "text/plain", Array.Empty<byte>(), "");
                     state.PairedDeckDevices.Add(new PairedDeckDevice
                     {
                         DeviceId = Guid.NewGuid().ToString("N"),
@@ -1016,8 +1066,6 @@ namespace OpenPixel.Services
                         AuthToken = token,
                         PairedAtMs = ConfigManager.GetTickMs()
                     });
-                    // Single-use pairing code consumed
-                    state.ActivePairingCode = "";
                 }
                 SavePairedDevices(state);
 
@@ -1035,22 +1083,25 @@ namespace OpenPixel.Services
 
             // 5. Authenticate subsequent commands using paired device token
             FlushRevokedDevicesIfCleared(state);
-            string authToken = ExtractParam("token");
-            if (string.IsNullOrEmpty(authToken)) authToken = req.BearerToken;
-            bool tokenAccepted = false;
-            if (!string.IsNullOrEmpty(authToken))
+            string authToken = req.BearerToken;
+            DeckPermissions access = null;
+            lock (state.SyncRoot)
             {
-                lock (state.SyncRoot)
+                PairedDeckDevice matched = null;
+                if (!string.IsNullOrEmpty(authToken))
+                    matched = state.PairedDeckDevices.Find(d => d.AuthToken == authToken);
+                else if (path == "/deck/shelf/file" && req.DownloadCookie.Length > 0)
+                    matched = state.PairedDeckDevices.Find(d => d.DownloadKey == req.DownloadCookie &&
+                        Environment.TickCount64 < d.DownloadUntil);
+                if (matched != null)
                 {
-                    var matched = state.PairedDeckDevices.Find(d => !string.IsNullOrEmpty(d.AuthToken) && d.AuthToken == authToken);
-                    if (matched != null)
-                    {
-                        matched.LastSeenMs = ConfigManager.GetTickMs();
-                        tokenAccepted = true;
-                    }
+                    matched.LastSeenMs = ConfigManager.GetTickMs();
+                    access = state.Settings.PermissionsFor(matched.DeviceId);
                 }
             }
-            if (!tokenAccepted)
+            if (access != null && !access.Allows(path, ""))
+                return ("403 Forbidden", "application/json", "{}"u8.ToArray(), "");
+            if (access == null)
             {
                 return ("401 Unauthorized", "application/json",
                         Encoding.UTF8.GetBytes("{\"error\":\"Device not paired or revoked\"}"), "");
@@ -1091,7 +1142,12 @@ namespace OpenPixel.Services
                 int remaining = 0;
                 lock (state.SyncRoot)
                 {
-                    if (!string.IsNullOrEmpty(targetDeviceId))
+                    if (!access.ManageDevices && (!string.IsNullOrEmpty(targetDeviceId) || !string.IsNullOrEmpty(targetKeyFp)) &&
+                        !state.PairedDeckDevices.Exists(d => d.AuthToken == authToken &&
+                            (targetDeviceId.Length > 0 ? d.DeviceId == targetDeviceId : d.KeyFingerprint == targetKeyFp)))
+                        return ("403 Forbidden", "application/json", "{}"u8.ToArray(), "");
+                    if (!access.ManageDevices) removed = state.PairedDeckDevices.RemoveAll(d => d.AuthToken == authToken);
+                    else if (!string.IsNullOrEmpty(targetDeviceId))
                     {
                         removed = state.PairedDeckDevices.RemoveAll(d => string.Equals(d.DeviceId, targetDeviceId, StringComparison.OrdinalIgnoreCase));
                     }
@@ -1132,13 +1188,13 @@ namespace OpenPixel.Services
                         {
                             index = i,
                             label = slot.Label,
-                            target = slot.TargetPath,
+                            target = access.Apps ? slot.TargetPath : "",
                             configured = !string.IsNullOrEmpty(slot.TargetPath),
                             iconB64 = EncodeSlotIconPngBase64(slot.IconPath)
                         });
                     }
                     var shelfList = new List<object>();
-                    for (int i = 0; i < Math.Min(12, state.ShelfFiles.Count); ++i)
+                    for (int i = 0; access.Shelf && i < Math.Min(12, state.ShelfFiles.Count); ++i)
                     {
                         var sf = state.ShelfFiles[i];
                         string extUp = (sf.Extension ?? "").TrimStart('.').ToUpperInvariant();
@@ -1154,7 +1210,7 @@ namespace OpenPixel.Services
                         });
                     }
                     var clipList = new List<object>();
-                    for (int i = 0; i < Math.Min(12, state.ClipboardHistory.Count); ++i)
+                    for (int i = 0; access.ClipboardHistory && i < Math.Min(12, state.ClipboardHistory.Count); ++i)
                     {
                         var ci = state.ClipboardHistory[i];
                         string txt = ci.Text ?? "";
@@ -1235,6 +1291,12 @@ namespace OpenPixel.Services
                     });
                 }
                 return ("200 OK", "application/json", Encoding.UTF8.GetBytes(json), "");
+            }
+
+            if (path == "/deck/wake")
+            {
+                SetThreadExecutionState(0x00000003u);
+                return ("200 OK", "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"), "");
             }
 
             // 7. Pad Endpoint (/deck/pad)
@@ -1336,9 +1398,8 @@ namespace OpenPixel.Services
                     var fi = new FileInfo(filePath);
                     if (fi.Length > 512L * 1024L * 1024L)
                         return ("413 Payload Too Large", "application/json", Encoding.UTF8.GetBytes("{\"error\":\"File over 512MB\"}"), "");
-                    byte[] raw = File.ReadAllBytes(filePath);
                     string safeName = SanitizeAsciiFilename(fileName);
-                    return ("200 OK", "application/octet-stream", raw, $"Content-Disposition: attachment; filename=\"{safeName}\"\r\n");
+                    return SendFile(output, filePath, $"Content-Disposition: attachment; filename=\"{safeName}\"\r\n");
                 }
                 catch
                 {
@@ -1501,31 +1562,6 @@ namespace OpenPixel.Services
                 return ("200 OK", "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"), "");
             }
 
-            if (path.Equals("/deck/shelf/file", StringComparison.OrdinalIgnoreCase))
-            {
-                if (int.TryParse(ExtractParam("idx"), out int idx))
-                {
-                    string filePath = "";
-                    string fileName = "file";
-                    lock (state.SyncRoot)
-                    {
-                        if (idx >= 0 && idx < state.ShelfFiles.Count)
-                        {
-                            filePath = state.ShelfFiles[idx].FullPath ?? "";
-                            fileName = state.ShelfFiles[idx].DisplayName ?? "file";
-                        }
-                    }
-                    if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
-                    {
-                        byte[] data = File.ReadAllBytes(filePath);
-                        string safeName = SanitizeAsciiFilename(fileName);
-                        return ("200 OK", "application/octet-stream", data,
-                            $"Content-Disposition: attachment; filename=\"{safeName}\"\r\n");
-                    }
-                }
-                return ("404 Not Found", "application/json", Encoding.UTF8.GetBytes("{\"error\":\"Not found\"}"), "");
-            }
-
             // 11. PC Power Endpoint (/deck/power — Lock, Lid-Close Sleep, Restart/Shutdown 30s grace, Abort)
             if (path.Equals("/deck/power", StringComparison.OrdinalIgnoreCase))
             {
@@ -1560,9 +1596,22 @@ namespace OpenPixel.Services
             }
         }
 
+        internal static bool IsRemoteAppTarget(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || path.Any(char.IsControl)) return false;
+            if (Uri.TryCreate(path, UriKind.Absolute, out var url) &&
+                url.Scheme is "http" or "https" && string.IsNullOrEmpty(url.UserInfo)) return true;
+            if (!path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;
+            if (Path.GetFileName(path) == path) return path.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+            return Path.IsPathFullyQualified(path) && char.IsAsciiLetter(path[0]) && path[1] == ':' &&
+                !path.AsSpan(2).Contains(':') && new DriveInfo(path[..3]).DriveType == DriveType.Fixed && File.Exists(path);
+        }
+
         internal static (bool Ok, string Error) ExecuteAddAppSlot(GlobalAppState state, string label, string appPath)
         {
             if (string.IsNullOrWhiteSpace(appPath)) return (false, "Missing app path");
+            appPath = appPath.Trim();
+            if (!IsRemoteAppTarget(appPath)) return (false, "Use a local executable or web URL");
             string safeLabel = label;
             if (string.IsNullOrWhiteSpace(safeLabel))
             {
@@ -1651,127 +1700,66 @@ namespace OpenPixel.Services
         public static void Start(GlobalAppState state)
         {
             if (_running) return;
+            SkipInteractiveAllowPromptForTest = false;
+            ApprovalHandlerForTest = null;
             _running = true;
             _activeState = state;
             LoadPairedDevices(state);
-            DetectPrivateNetworkAndLocalIp(state);
-            // Certificate generation is slow on a fresh profile; never block the
-            // listeners on it. The TLS thread (or this warm-up) mints it once.
-            new Thread(() => EnsurePcTlsCertificate(state)) { IsBackground = true }.Start();
-            GenerateTwoMinutePairingCode(state);
-
-            _networkAddressChangedHandler = (_, _) =>
-            {
-                if (_running && _activeState != null)
-                {
-                    DetectPrivateNetworkAndLocalIp(_activeState);
-                }
-            };
+            _networkAddressChangedHandler = (_, _) => { if (_running) ApplyDeckEnabled(state); };
             try { NetworkChange.NetworkAddressChanged += _networkAddressChangedHandler; } catch { }
 
             if (state.Settings.LoopbackApiEnabled)
             {
                 new Thread(() => RunLoopbackServer(state)) { IsBackground = true }.Start();
             }
-            int httpGeneration = _deckGeneration;
-            new Thread(() => RunHttpDeckAndShelfServer(state, httpGeneration)) { IsBackground = true }.Start();
-
-            // Listeners start with the app. They are closed only by an explicit
-            // toggle OFF (ApplyDeckEnabled), which also drops live sockets and the
-            // pairing code, so the toggle can never stick ON with dead servers.
-            lock (_deckLock)
-            {
-                if (!_deckEnabled)
-                {
-                    _deckEnabled = true;
-                    StartDeckThreads(state, ++_deckGeneration);
-                }
-            }
-        }
-
-        private static void StartDeckThreads(GlobalAppState state, int generation)
-        {
-            // Bind the TLS socket before returning: the app's loopback port is what
-            // clients use as a readiness signal, so it must not come up first.
-            TcpListener tls = null;
-            try
-            {
-                tls = new TcpListener(IPAddress.Any, state.Settings.PcDeckTlsPort);
-                tls.Start();
-                _deckTlsListener = tls;
-            }
-            catch (Exception ex)
-            {
-                ConfigManager.LogDiagnostic("deck tls bind: " + ex.Message);
-                try { tls?.Stop(); } catch { }
-                tls = null;
-            }
-
-            new Thread(() => RunTlsDeckServer(state, generation, tls)) { IsBackground = true }.Start();
-            new Thread(() => RunUdpDiscoveryResponder(state, generation)) { IsBackground = true }.Start();
+            ApplyDeckEnabled(state);
         }
 
         public static bool IsDeckRunning => _deckEnabled;
+        private static string _boundAddress = "";
+        private static readonly SemaphoreSlim _connections = new(16);
 
-        // Idempotent: starts the HTTP/TLS/UDP deck servers when the deck is enabled
-        // on a private network, and fully tears them down (listeners, live sockets,
-        // pairing code) when it is switched off. Never leaves the toggle stuck ON.
         public static void ApplyDeckEnabled(GlobalAppState state)
         {
             if (state == null) return;
-            // The toggle alone decides whether sockets exist. On a public network
-            // the request handlers still answer 403, and DetectPrivateNetworkAndLocalIp
-            // forces the toggle off (which closes these sockets).
-            bool enable = state.Settings.PcDeckEnabled;
+            if (!state.Settings.PcDeckEnabled) state.ActivePairingCode = "";
+            if (!_running) return;
+            bool requested = state.Settings.PcDeckEnabled || Sharing(state);
+            bool trusted = requested && DetectPrivateNetworkAndLocalIp(state);
             lock (_deckLock)
             {
-                if (enable == _deckEnabled) return;
-                _deckEnabled = enable;
-                ConfigManager.LogDiagnostic($"deck sockets {(enable ? "on" : "off")}");
+                if (!_running) return;
+                _refresh.Change(requested ? 5000 : Timeout.Infinite, Timeout.Infinite);
+                bool deck = trusted && state.Settings.PcDeckEnabled;
+                string address = trusted && (deck || Sharing(state)) ? state.LocalPrivateIp : "";
+                if (address == _boundAddress && deck == _deckEnabled && (address == "" || _deckTlsListener != null)) return;
+                bool revoke = _deckEnabled && !deck;
+                _deckEnabled = deck;
                 int generation = ++_deckGeneration;
-                if (enable)
+                StopDeckSockets(revoke ? state : null);
+                if (address == "") return;
+                try
                 {
-                    _activeState ??= state;
-                    // The plain-HTTP listener also serves the phone file shelf, which
-                    // is a separate feature and stays up; deck endpoints on it answer
-                    // 403 while PcDeckEnabled is false.
-                    StartDeckThreads(state, generation);
+                    var tls = new TcpListener(IPAddress.Parse(address), state.Settings.PcDeckTlsPort);
+                    tls.Start(16);
+                    _deckTlsListener = tls;
+                    _boundAddress = address;
+                    new Thread(() => RunTlsDeckServer(state, generation, tls)) { IsBackground = true }.Start();
+                    if (deck) new Thread(() => RunUdpDiscoveryResponder(state, generation)) { IsBackground = true }.Start();
                 }
-                else
-                {
-                    StopDeckSockets(state);
-                }
+                catch (Exception ex) { _deckEnabled = false; ConfigManager.LogDiagnostic("TLS listener: " + ex.Message); }
             }
         }
 
         private static void StopDeckSockets(GlobalAppState state)
         {
-            // The HTTP listener is shared with the phone file shelf, which is a
-            // separate feature, so only the deck-only sockets are torn down here.
+            _boundAddress = "";
             try { _deckTlsListener?.Stop(); } catch { }
             try { _udpDiscovery?.Close(); } catch { }
             _deckTlsListener = null;
             _udpDiscovery = null;
-
-            // In-flight requests run on the thread pool; do not yank the socket that
-            // the caller itself is serving, but do close every other live socket.
-            if (!Thread.CurrentThread.IsThreadPoolThread)
-            {
-                foreach (TcpClient live in _deckClients.Keys)
-                {
-                    try { live.Close(); } catch { }
-                }
-                _deckClients.Clear();
-            }
-
-            GlobalAppState active = state ?? _activeState;
-            if (active != null)
-            {
-                lock (active.SyncRoot)
-                {
-                    active.ActivePairingCode = "";
-                }
-            }
+            foreach (TcpClient live in _deckClients.Keys) live.Dispose();
+            if (state != null) state.ActivePairingCode = "";
         }
 
         public static void Stop()
@@ -1789,8 +1777,7 @@ namespace OpenPixel.Services
             }
             try { _loopbackListener?.Stop(); } catch { }
             _loopbackListener = null;
-            try { _deckHttpListener?.Stop(); } catch { }
-            _deckHttpListener = null;
+            _refresh.Change(Timeout.Infinite, Timeout.Infinite);
             lock (_deckLock)
             {
                 _deckEnabled = false;
@@ -1799,12 +1786,13 @@ namespace OpenPixel.Services
             }
         }
 
-        private static string ReadHttpRequestFromStream(Stream s, int maxBytes = 65536)
+        internal static string ReadHttpRequestFromStream(Stream s, int maxBytes = 65536)
         {
             using var ms = new MemoryStream();
             byte[] buf = new byte[4096];
             int headerEnd = -1;
             int contentLength = 0;
+            bool lengthSeen = false;
 
             while (ms.Length < maxBytes)
             {
@@ -1829,12 +1817,14 @@ namespace OpenPixel.Services
                         headerEnd = idx + sep;
                         foreach (string line in partial.Substring(0, idx).Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
                         {
+                            if (line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase)) return "";
                             if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                             {
-                                if (int.TryParse(line.Substring(15).Trim(), out int cl) && cl > 0)
-                                {
-                                    contentLength = Math.Min(cl, maxBytes - headerEnd);
-                                }
+                                if (lengthSeen) return "";
+                                lengthSeen = true;
+                                if (!int.TryParse(line.Substring(15).Trim(), out int cl) || cl < 0 || cl > maxBytes - headerEnd)
+                                    return "";
+                                contentLength = cl;
                             }
                         }
                     }
@@ -1845,6 +1835,7 @@ namespace OpenPixel.Services
                     break;
                 }
             }
+            if (headerEnd < 0 || ms.Length != headerEnd + contentLength) return "";
             return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         }
 
@@ -1852,89 +1843,49 @@ namespace OpenPixel.Services
         {
             try
             {
+                string token = PrivateFiles.LoopbackToken();
                 _loopbackListener = new TcpListener(IPAddress.Loopback, state.Settings.LoopbackApiPort);
                 _loopbackListener.Start();
                 while (_running)
                 {
                     using TcpClient client = _loopbackListener.AcceptTcpClient();
-                    client.ReceiveTimeout = 5000;
-                    client.SendTimeout = 5000;
-                    using NetworkStream ns = client.GetStream();
-                    string raw = ReadHttpRequestFromStream(ns, 16384);
-                    if (!string.IsNullOrEmpty(raw))
+                    try
                     {
-                        HandleLoopbackRequest(state, raw, out string json);
-                        WriteHttpResponse(ns, "200 OK", "application/json", Encoding.UTF8.GetBytes(json));
-                    }
-                }
-            }
-            catch { }
-        }
-
-        private static void RunHttpDeckAndShelfServer(GlobalAppState state, int generation)
-        {
-            TcpListener listener = null;
-            try
-            {
-                listener = new TcpListener(IPAddress.Any, state.Settings.PcDeckPort);
-                _deckHttpListener = listener;
-                listener.Start();
-                // HTTP + shelf live as long as the app does; the deck flag only
-                // gates the deck endpoints inside ProcessDeckOrShelfRequest.
-                while (_running)
-                {
-                    TcpClient client = listener.AcceptTcpClient();
-                    _deckClients.TryAdd(client, 0);
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        try
+                        client.ReceiveTimeout = 5000;
+                        client.SendTimeout = 5000;
+                        using NetworkStream ns = client.GetStream();
+                        string raw = ReadHttpRequestFromStream(ns, 16384);
+                        if (!string.IsNullOrEmpty(raw))
                         {
-                            using (client)
+                            var req = ParseHttpRequest(raw);
+                            if (req.Path != "/" && req.BearerToken != token)
                             {
-                                client.ReceiveTimeout = 5000;
-                                client.SendTimeout = 5000;
-                                RefreshNetworkStateIfStale(state);
-                                using NetworkStream ns = client.GetStream();
-                                string raw = ReadHttpRequestFromStream(ns, 65536);
-                                if (string.IsNullOrEmpty(raw)) return;
-                                string ip = ((IPEndPoint)client.Client.RemoteEndPoint)?.Address.ToString() ?? "";
-                                var (st, ct, body, extra) = ProcessDeckOrShelfRequest(state, raw, ip);
-                                WriteHttpResponse(ns, st, ct, body, extra);
+                                WriteHttpResponse(ns, "401 Unauthorized", "application/json", "{}"u8.ToArray());
+                                continue;
                             }
+                            string query = string.Join("&", req.Params.Select(pair =>
+                                Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)));
+                            HandleLoopbackRequest(state, req.Path == "/" ? "/" : req.Path + "?" + query, out string json);
+                            WriteHttpResponse(ns, "200 OK", "application/json", Encoding.UTF8.GetBytes(json));
                         }
-                        catch { }
-                        finally { _deckClients.TryRemove(client, out byte _drained); }
-                    });
+                    }
+                    catch (Exception ex) when (ex is IOException or SocketException or FormatException or ArgumentException) { }
                 }
             }
             catch { }
-            finally
-            {
-                try { listener?.Stop(); } catch { }
-                if (ReferenceEquals(_deckHttpListener, listener)) _deckHttpListener = null;
-            }
         }
 
-        private static void RunTlsDeckServer(GlobalAppState state, int generation, TcpListener bound = null)
+        private static void RunTlsDeckServer(GlobalAppState state, int generation, TcpListener listener)
         {
-            TcpListener listener = bound;
             try
             {
-                if (listener == null)
-                {
-                    listener = new TcpListener(IPAddress.Any, state.Settings.PcDeckTlsPort);
-                    _deckTlsListener = listener;
-                    listener.Start();
-                }
-
-                // The certificate is minted after the bind so a slow RSA keygen on a
-                // fresh profile never shows clients a closed port.
                 var cert = EnsurePcTlsCertificate(state);
                 ConfigManager.LogDiagnostic($"deck tls start cert={(cert != null)} port={state.Settings.PcDeckTlsPort}");
                 if (cert == null) return;
-                while (_deckEnabled && generation == _deckGeneration)
+                while (_running && generation == _deckGeneration)
                 {
                     TcpClient client = listener.AcceptTcpClient();
+                    if (!_connections.Wait(0)) { client.Dispose(); continue; }
                     _deckClients.TryAdd(client, 0);
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
@@ -1942,24 +1893,28 @@ namespace OpenPixel.Services
                         {
                             using (client)
                             {
-                                client.ReceiveTimeout = 35000;
-                                client.SendTimeout = 35000;
+                                client.ReceiveTimeout = 10000;
+                                client.SendTimeout = 10000;
                                 RefreshNetworkStateIfStale(state);
                                 using var ssl = new SslStream(client.GetStream(), false);
-                                ssl.ReadTimeout = 35000;
-                                ssl.WriteTimeout = 35000;
+                                ssl.ReadTimeout = 10000;
+                                ssl.WriteTimeout = 10000;
                                 ssl.AuthenticateAsServer(cert, clientCertificateRequired: false, checkCertificateRevocation: false);
                                 string raw = ReadHttpRequestFromStream(ssl, 65536);
                                 if (!string.IsNullOrEmpty(raw))
                                 {
+                                    if (!_running || generation != _deckGeneration) return;
+                                    RefreshNetworkStateIfStale(state);
+                                    if (!state.IsNetworkPrivate || state.LocalPrivateIp != _boundAddress) return;
                                     string ip = ((IPEndPoint)client.Client.RemoteEndPoint)?.Address.ToString() ?? "";
-                                    var (st, ct, body, extra) = ProcessDeckOrShelfRequest(state, raw, ip);
-                                    WriteHttpResponse(ssl, st, ct, body, extra);
+                                    if (!IsRfc1918Ipv4(IPAddress.Parse(ip), out string _peer)) return;
+                                    var (st, ct, body, extra) = ProcessDeckOrShelfRequest(state, raw, ip, ssl);
+                                    if (st.Length != 0) WriteHttpResponse(ssl, st, ct, body, extra);
                                 }
                             }
                         }
                         catch { }
-                        finally { _deckClients.TryRemove(client, out byte _drained); }
+                        finally { _deckClients.TryRemove(client, out byte removed); _connections.Release(); }
                     });
                 }
             }
@@ -1979,78 +1934,18 @@ namespace OpenPixel.Services
             UdpClient udp = null;
             try
             {
-                udp = new UdpClient(47826);
-                _udpDiscovery = udp;
+                lock (_deckLock)
+                {
+                    if (!_deckEnabled || generation != _deckGeneration) return;
+                    udp = new UdpClient(47826, AddressFamily.InterNetwork);
+                    _udpDiscovery = udp;
+                }
                 while (_deckEnabled && generation == _deckGeneration)
                 {
                     IPEndPoint ep = new(IPAddress.Any, 0);
                     byte[] req = udp.Receive(ref ep);
                     string msg = Encoding.UTF8.GetString(req);
-                    if (msg.StartsWith("WAKE|", StringComparison.Ordinal))
-                    {
-                        // Instant Wi-Fi wake from Modern Standby / Lid-Close Sleep
-                        string[] parts = msg.Split('|');
-                        if (parts.Length >= 2)
-                        {
-                            string tok = parts[1];
-                            bool authed;
-                            lock (state.SyncRoot)
-                            {
-                                var m = state.PairedDeckDevices.Find(d => !string.IsNullOrEmpty(d.AuthToken) && d.AuthToken == tok);
-                                authed = m != null;
-                                if (m != null) m.LastSeenMs = ConfigManager.GetTickMs();
-                            }
-                            if (authed)
-                            {
-                                try
-                                {
-                                    SetThreadExecutionState(0x00000001u | 0x00000002u); // ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-                                    SendMessageW((IntPtr)0xFFFF, 0x0112, (IntPtr)0xF170, (IntPtr)(-1)); // SC_MONITORPOWER ON
-                                    mouse_event(0x0001, 1, 0, 0, UIntPtr.Zero);
-                                    mouse_event(0x0001, -1, 0, 0, UIntPtr.Zero);
-                                }
-                                catch { }
-                            }
-                        }
-                        continue;
-                    }
-                    if (msg.StartsWith("PAD|", StringComparison.Ordinal))
-                    {
-                        // Ultra-low-latency (<0.5ms) authenticated UDP trackpad fast-path:
-                        // PAD|<token>|move|<dx>|<dy>  or  PAD|<token>|scroll|<dy>  or  PAD|<token>|lclick|rclick|drag_start|drag_end
-                        string[] parts = msg.Split('|');
-                        if (parts.Length >= 3)
-                        {
-                            string tok = parts[1];
-                            bool authed;
-                            lock (state.SyncRoot)
-                            {
-                                var m = state.PairedDeckDevices.Find(d => !string.IsNullOrEmpty(d.AuthToken) && d.AuthToken == tok);
-                                authed = m != null;
-                                if (m != null) m.LastSeenMs = ConfigManager.GetTickMs();
-                            }
-                            if (authed)
-                            {
-                                string act = parts[2];
-                                if (act == "move" && parts.Length >= 5
-                                    && int.TryParse(parts[3], out int dx)
-                                    && int.TryParse(parts[4], out int dy))
-                                {
-                                    var pt = Cursor.Position;
-                                    Cursor.Position = new Point(pt.X + dx, pt.Y + dy);
-                                }
-                                else if (act == "scroll" && parts.Length >= 4 && int.TryParse(parts[3], out int sdy))
-                                {
-                                    mouse_event(0x0800, 0, 0, sdy * 120, UIntPtr.Zero);
-                                }
-                                else if (act == "lclick") SendMouseFlag(0x0002 | 0x0004);
-                                else if (act == "rclick") SendMouseFlag(0x0008 | 0x0010);
-                                else if (act == "drag_start") SendMouseFlag(0x0002);
-                                else if (act == "drag_end") SendMouseFlag(0x0004);
-                            }
-                        }
-                        continue;
-                    }
+                    if (!_deckEnabled || generation != _deckGeneration || !IsRfc1918Ipv4(ep.Address, out _)) continue;
                     RefreshNetworkStateIfStale(state);
                     if (TryBuildUdpDiscoveryReply(state, msg, out string replyJson))
                     {
@@ -2067,13 +1962,36 @@ namespace OpenPixel.Services
             }
         }
 
-        private static void WriteHttpResponse(Stream s, string status, string contentType, byte[] body, string extraHeaders = "")
+        private static (string, string, byte[], string) SendFile(Stream output, string path, string disposition)
         {
-            string hdr = $"HTTP/1.1 {status}\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n{extraHeaders}\r\n";
-            byte[] hBytes = Encoding.UTF8.GetBytes(hdr);
-            s.Write(hBytes, 0, hBytes.Length);
+            // The in-process protocol harness consumes the body directly. Live sockets stream it.
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+            const string mime = "application/octet-stream";
+            if (output == null)
+            {
+                if (file.Length > 512L * 1024 * 1024) return ("413 Payload Too Large", mime, [], "");
+                byte[] bytes = new byte[file.Length];
+                file.ReadExactly(bytes);
+                return ("200 OK", mime, bytes, disposition);
+            }
+            WriteHeaders(output, "200 OK", mime, file.Length, disposition);
+            file.CopyTo(output, 64 * 1024);
+            output.Flush();
+            return ("", mime, [], "");
+        }
+
+        internal static void WriteHttpResponse(Stream s, string status, string contentType, byte[] body, string extraHeaders = "")
+        {
+            WriteHeaders(s, status, contentType, body.Length, extraHeaders);
             s.Write(body, 0, body.Length);
             s.Flush();
+        }
+
+        private static void WriteHeaders(Stream s, string status, string contentType, long length, string extraHeaders)
+        {
+            string hdr = $"HTTP/1.1 {status}\r\nContent-Type: {contentType}\r\nContent-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n{extraHeaders}\r\n";
+            byte[] hBytes = Encoding.UTF8.GetBytes(hdr);
+            s.Write(hBytes, 0, hBytes.Length);
         }
 
         private const uint INPUT_KEYBOARD = 1;
@@ -2281,6 +2199,7 @@ namespace OpenPixel.Services
                 using MemoryStream memoryStream = new MemoryStream();
                 bitmap.Save(memoryStream, ImageFormat.Png);
                 string text = Convert.ToBase64String(memoryStream.ToArray());
+                if (_slotIconCache.Count >= 128) _slotIconCache.Clear();
                 _slotIconCache[iconPath] = text;
                 return text;
             }

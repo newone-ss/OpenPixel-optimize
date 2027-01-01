@@ -24,78 +24,42 @@ namespace OpenPixel.Services
     /// </summary>
     public static class IosDeckWebApp
     {
-        private static readonly object SessionLock = new();
-        private static readonly HashSet<string> AuthorizedTokens = new(StringComparer.Ordinal);
-
         public static string BuildIosUrl(GlobalAppState state)
         {
-            if (state == null) return "http://127.0.0.1:47824/ios";
-            LocalNetworkServers.DetectPrivateNetworkAndLocalIp(state);
+            if (state == null) return "https://127.0.0.1:47825/ios";
+            LocalNetworkServers.RefreshNetworkStateIfStale(state);
             if (string.IsNullOrWhiteSpace(state.ActivePairingCode) || ConfigManager.GetTickMs() > state.PairingCodeExpireMs)
                 LocalNetworkServers.GenerateTwoMinutePairingCode(state);
             lock (state.SyncRoot)
             {
                 string ip = string.IsNullOrWhiteSpace(state.LocalPrivateIp) ? "127.0.0.1" : state.LocalPrivateIp;
-                int port = state.Settings.PcDeckPort > 0 ? state.Settings.PcDeckPort : 47824;
-                return $"http://{ip}:{port}/ios?pin={state.ActivePairingCode}";
+                int port = state.Settings.PcDeckTlsPort > 0 ? state.Settings.PcDeckTlsPort : 47825;
+                return $"https://{ip}:{port}/ios#pin={state.ActivePairingCode}";
             }
         }
 
         private static bool IsAuthorized(GlobalAppState state, string remoteIp, Dictionary<string, string> queryParams, out string issuedToken)
         {
             issuedToken = "";
-            if (remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "::ffff:127.0.0.1")
-                return true;
-
+            if (!state.Settings.PcDeckEnabled || !state.IsNetworkPrivate) return false;
             if (queryParams.TryGetValue("tok", out string tok) && !string.IsNullOrEmpty(tok))
             {
-                lock (SessionLock)
-                {
-                    if (AuthorizedTokens.Contains(tok)) { issuedToken = tok; return true; }
-                }
-                // Also accept persisted tokens from PairedDeckDevices so iOS never gets stuck
-                // "Connecting forever" or loses pairing after OpenPixel restarts!
-                bool persisted = false;
                 lock (state.SyncRoot)
                 {
-                    persisted = state.PairedDeckDevices != null &&
-                                state.PairedDeckDevices.Exists(d => d != null && !string.IsNullOrEmpty(d.AuthToken) && d.AuthToken == tok);
-                }
-                if (persisted)
-                {
-                    lock (SessionLock)
-                    {
-                        if (AuthorizedTokens.Count > 24) AuthorizedTokens.Clear();
-                        AuthorizedTokens.Add(tok);
-                    }
+                    if (!state.PairedDeckDevices.Exists(d => d.AuthToken == tok && d.OsVersion == "iOS web app")) return false;
                     issuedToken = tok;
                     return true;
                 }
             }
-
-            if (queryParams.TryGetValue("pin", out string pin) && !string.IsNullOrWhiteSpace(pin))
+            if (!queryParams.TryGetValue("pin", out string pin) ||
+                !LocalNetworkServers.ConsumeCode(state, pin) || !LocalNetworkServers.ApproveIos(remoteIp)) return false;
+            issuedToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+            lock (state.SyncRoot)
             {
-                bool validPin;
-                lock (state.SyncRoot)
-                {
-                    validPin = !string.IsNullOrWhiteSpace(state.ActivePairingCode) &&
-                               string.Equals(pin.Trim(), state.ActivePairingCode.Trim(), StringComparison.Ordinal);
-                }
-                if (validPin)
-                {
-                    byte[] bytes = new byte[18];
-                    RandomNumberGenerator.Fill(bytes);
-                    issuedToken = Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
-                    lock (SessionLock)
-                    {
-                        if (AuthorizedTokens.Count > 24) AuthorizedTokens.Clear();
-                        AuthorizedTokens.Add(issuedToken);
-                    }
-                    return true;
-                }
+                if (!state.Settings.PcDeckEnabled || !state.IsNetworkPrivate) return false;
+                MarkIosDeviceActive(state, issuedToken, remoteIp, pairing: true);
             }
-
-            return false;
+            return true;
         }
 
         public static bool TryHandleRequest(
@@ -114,10 +78,15 @@ namespace OpenPixel.Services
                 return false;
             }
 
+            if (!state.Settings.PcDeckEnabled || !state.IsNetworkPrivate)
+            {
+                response = ("403 Forbidden", "application/json", Array.Empty<byte>(), "");
+                return true;
+            }
+            if (!path.Equals("/ios/api/pair", StringComparison.OrdinalIgnoreCase)) queryParams.Remove("pin");
             if (path.Equals("/ios/manifest.json", StringComparison.OrdinalIgnoreCase))
             {
-                string tokQ = queryParams.TryGetValue("tok", out string tq) ? tq.Trim() : "";
-                string startUrl = string.IsNullOrEmpty(tokQ) ? "/ios" : $"/ios?tok={Uri.EscapeDataString(tokQ)}";
+                const string startUrl = "/ios";
                 string manifest = JsonSerializer.Serialize(new
                 {
                     name = "OpenPixel Deck",
@@ -151,13 +120,7 @@ namespace OpenPixel.Services
 
             if (path.Equals("/ios", StringComparison.OrdinalIgnoreCase))
             {
-                bool authedOnOpen = IsAuthorized(state, remoteIp, queryParams, out string initialToken);
-                if (authedOnOpen && !string.IsNullOrWhiteSpace(initialToken))
-                {
-                    MarkIosDeviceActive(state, initialToken, remoteIp);
-                }
-                bool isLocal = remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "::ffff:127.0.0.1";
-                string html = BuildIosHtml(Environment.MachineName, initialToken, isLocal);
+                string html = BuildIosHtml(Environment.MachineName, "", false);
                 response = ("200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), "Cache-Control: no-store\r\n");
                 return true;
             }
@@ -180,10 +143,50 @@ namespace OpenPixel.Services
                 return true;
             }
 
+            if (path.Equals("/ios/monitor", StringComparison.OrdinalIgnoreCase))
+            {
+                response = ("200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildMonitorHtml("")), "");
+                return true;
+            }
+            // A saved Shortcuts URL can submit an OTP, never control the PC or read state.
+            if (path.Equals("/ios/api/otp", StringComparison.OrdinalIgnoreCase) &&
+                queryParams.TryGetValue("shortcut", out var shortcut) && !string.IsNullOrEmpty(shortcut))
+            {
+                lock (state.SyncRoot)
+                {
+                    var owner = state.PairedDeckDevices.Find(d => d.OtpShortcutKey == shortcut);
+                    if (owner != null) queryParams["tok"] = owner.AuthToken;
+                }
+            }
             if (!IsAuthorized(state, remoteIp, queryParams, out string activeToken))
             {
                 response = ("401 Unauthorized", "application/json", Encoding.UTF8.GetBytes("{\"ok\":false,\"needPin\":true}"), "");
                 return true;
+            }
+
+            DeckPermissions access;
+            string downloadHeader = "";
+            lock (state.SyncRoot)
+            {
+                var device = state.PairedDeckDevices.Find(d => d.AuthToken == activeToken);
+                if (device == null)
+                {
+                    response = ("401 Unauthorized", "application/json", [], "");
+                    return true;
+                }
+                access = state.Settings.PermissionsFor(device.DeviceId);
+                if (!access.Allows(path, queryParams.GetValueOrDefault("cmd", "")))
+                {
+                    response = ("403 Forbidden", "application/json", [], "");
+                    return true;
+                }
+                if (path == "/ios/api/state" && access.Shelf)
+                {
+                    if (Environment.TickCount64 >= device.DownloadUntil)
+                        device.DownloadKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+                    device.DownloadUntil = Environment.TickCount64 + 60000;
+                    downloadHeader = $"Set-Cookie: __Host-deckfile={device.DownloadKey}; Secure; HttpOnly; Path=/; SameSite=Strict; Max-Age=60\r\n";
+                }
             }
 
             // Every action from the phone proves it is still talking to the PC, so the
@@ -192,16 +195,8 @@ namespace OpenPixel.Services
 
             if (path.Equals("/ios/api/state", StringComparison.OrdinalIgnoreCase))
             {
-                string json = BuildStateJson(state);
-                response = ("200 OK", "application/json", Encoding.UTF8.GetBytes(json), "Cache-Control: no-store\r\n");
-                return true;
-            }
-
-            if (path.Equals("/ios/monitor", StringComparison.OrdinalIgnoreCase))
-            {
-                string activeTok = queryParams.TryGetValue("tok", out string t) ? t : "";
-                string html = BuildMonitorHtml(activeTok);
-                response = ("200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), "Cache-Control: no-store\r\n");
+                string json = BuildStateJson(state, activeToken, access);
+                response = ("200 OK", "application/json", Encoding.UTF8.GetBytes(json), downloadHeader);
                 return true;
             }
 
@@ -283,12 +278,11 @@ namespace OpenPixel.Services
         // app used its own token list, so the phone worked but the notch stayed on
         // "Waiting" and no phone was listed. The first pair adds the phone to the
         // same paired list, and every later request marks it as seen.
-        private static void MarkIosDeviceActive(GlobalAppState state, string token, string remoteIp)
+        private static void MarkIosDeviceActive(GlobalAppState state, string token, string remoteIp, bool pairing = false)
         {
             if (state == null) return;
-            bool local = remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "::ffff:127.0.0.1";
-            if (string.IsNullOrWhiteSpace(token) && local) return;
-            string useToken = string.IsNullOrWhiteSpace(token) ? "local-console" : token;
+            if (string.IsNullOrEmpty(token)) return;
+            string useToken = token;
             bool added = false;
             long now = ConfigManager.GetTickMs();
             lock (state.SyncRoot)
@@ -300,6 +294,7 @@ namespace OpenPixel.Services
                 }
                 if (dev == null)
                 {
+                    if (!pairing) return;
                     dev = new PairedDeckDevice
                     {
                         DeviceId = Guid.NewGuid().ToString("N"),
@@ -310,6 +305,7 @@ namespace OpenPixel.Services
                         IpAddress = remoteIp ?? "",
                         KeyFingerprint = "",
                         AuthToken = useToken,
+                        OtpShortcutKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)),
                         PairedAtMs = now
                     };
                     state.PairedDeckDevices.Add(dev);
@@ -518,7 +514,7 @@ namespace OpenPixel.Services
             return (true, "");
         }
 
-        private static string BuildStateJson(GlobalAppState state)
+        private static string BuildStateJson(GlobalAppState state, string token, DeckPermissions access)
         {
             var mem = MemoryOptimizerService.GetSnapshot(refreshTopApps: false);
             var apps = new List<object>();
@@ -541,7 +537,7 @@ namespace OpenPixel.Services
                     });
                 }
 
-                for (int i = 0; i < Math.Min(12, state.ShelfFiles.Count); ++i)
+                for (int i = 0; access.Shelf && i < Math.Min(12, state.ShelfFiles.Count); ++i)
                 {
                     var sf = state.ShelfFiles[i];
                     string extUp = (sf.Extension ?? "").TrimStart('.').ToUpperInvariant();
@@ -558,7 +554,7 @@ namespace OpenPixel.Services
                     });
                 }
 
-                for (int i = 0; i < Math.Min(12, state.ClipboardHistory.Count); ++i)
+                for (int i = 0; access.ClipboardHistory && i < Math.Min(12, state.ClipboardHistory.Count); ++i)
                 {
                     var ci = state.ClipboardHistory[i];
                     string txt = ci?.Text ?? "";
@@ -605,9 +601,10 @@ namespace OpenPixel.Services
 
                 return JsonSerializer.Serialize(new
                 {
+                    shortcutKey = state.PairedDeckDevices.Find(d => d.AuthToken == token)?.OtpShortcutKey,
                     pcName = Environment.MachineName,
                     ip = state.LocalPrivateIp ?? "",
-                    port = state.Settings.PcDeckPort > 0 ? state.Settings.PcDeckPort : 47824,
+                    port = state.Settings.PcDeckTlsPort > 0 ? state.Settings.PcDeckTlsPort : 47825,
                     mac = state.LocalMacAddress ?? "",
                     cpu = (int)MathF.Round(state.Telemetry.CpuPercent),
                     gpu = (int)MathF.Round(state.Telemetry.GpuPercent),
@@ -657,7 +654,6 @@ namespace OpenPixel.Services
         private static string BuildIosHtml(string pcName, string initialToken, bool isLoopback)
         {
             string safePc = WebUtility.HtmlEncode(pcName ?? "Desk PC");
-            string safeTok = WebUtility.HtmlEncode(initialToken ?? "");
             string localFlag = isLoopback ? "true" : "false";
 
             return $$"""
@@ -1401,7 +1397,7 @@ namespace OpenPixel.Services
 
       <div class="glass-card">
         <div style="display:flex;gap:8px;margin-bottom:8px">
-          <button class="btn-primary-full pressable" style="margin-top:0;flex:1;background:linear-gradient(135deg,#38bdf8,#6366f1);color:#fff" onclick="window.location.href='/ios/monitor?tok='+encodeURIComponent(tok)">Use Phone as Second Monitor</button>
+          <button class="btn-primary-full pressable" style="margin-top:0;flex:1;background:linear-gradient(135deg,#38bdf8,#6366f1);color:#fff" onclick="window.location.href='/ios/monitor'">Use Phone as Second Monitor</button>
         </div>
         <div style="display:flex;gap:8px;margin-bottom:8px">
           <button class="btn-primary-full pressable" style="margin-top:0;flex:1" id="btnWakePc" onclick="wakePcInfo()"></button>
@@ -1488,13 +1484,13 @@ namespace OpenPixel.Services
 
 <script>
 const IS_LOCAL = {{localFlag}};
-let tok = '{{safeTok}}' || new URLSearchParams(location.search).get('tok') || localStorage.getItem('op_ios_tok') || '';
-if (tok) {
-  localStorage.setItem('op_ios_tok', tok);
-  const ml = document.getElementById('manifestLink');
-  if (ml) ml.href = '/ios/manifest.json?tok=' + encodeURIComponent(tok);
+let shortcutKey = '';
+let tok = localStorage.getItem('op_ios_tok') || '';
+const qrPin = new URLSearchParams(location.hash.slice(1)).get('pin');
+if (location.hash || location.search) history.replaceState(null, '', '/ios');
+function deckFetch(url, options = {}) {
+  return fetch(url, { ...options, headers: { Authorization: 'Bearer ' + tok } });
 }
-if (location.search.includes('pin=') || location.search.includes('tok=')) history.replaceState(null, '', '/ios');
 
 const isIosSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.navigator.standalone;
 if (isIosSafari) document.getElementById('iosTip').style.display = 'block';
@@ -1843,8 +1839,8 @@ function openShelfModal(idx) {
     ${preview}
     <div style="font-size:13px;color:var(--muted);text-align:center;margin-bottom:16px;word-break:break-word">${esc(s.name)} (${kb} KB)</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
-      <a class="otp-btn primary pressable" style="text-decoration:none" href="/download/${s.index}" download="${esc(s.name)}">Download</a>
-      <div class="otp-btn pressable" onclick="copyText('${esc(s.name).replace(/'/g,"\\'")}');closeModal()">Copy Name</div>
+      <a class="otp-btn primary pressable" style="text-decoration:none" href="/deck/shelf/file?idx=${s.index}" download="${esc(s.name)}">Download</a>
+      <div class="otp-btn pressable" data-name="${esc(s.name)}" onclick="copyText(this.dataset.name);closeModal()">Copy Name</div>
     </div>
     <div class="otp-btn pressable" onclick="closeModal()">Cancel</div>
   `);
@@ -1872,8 +1868,8 @@ const PAD_MULTS = [0.65, 1.0, 1.55, 2.25];
 const SCR_MULTS = [0.55, 1.0, 1.45, 2.10];
 
 function padCmd(a, dx = 0, dy = 0, text = '') {
-  const q = new URLSearchParams({ a, dx, dy, text, tok });
-  fetch('/ios/api/pad?' + q.toString(), { method: 'POST' }).catch(() => {});
+  const q = new URLSearchParams({ a, dx, dy, text });
+  deckFetch('/ios/api/pad', { method: 'POST', body: q }).catch(() => {});
 }
 function hexToRgb(hex) {
   const h = (hex || '#2BE4EA').replace('#', '');
@@ -2378,38 +2374,36 @@ async function sendManualOtp(isOtp) {
   const txt = el.value.trim();
   if (!txt) { toast('Enter a code or notification first'); return; }
   const ep = isOtp ? '/ios/api/otp' : '/ios/api/notify';
-  const q = new URLSearchParams(isOtp ? { text: txt, sender: 'iPhone', source: 'SMS / Mail', tok } : { title: 'iPhone', body: txt, tok });
-  await fetch(ep + '?' + q.toString(), { method: 'POST' });
+  const q = new URLSearchParams(isOtp ? { text: txt, sender: 'iPhone', source: 'SMS / Mail' } : { title: 'iPhone', body: txt });
+  await deckFetch(ep, { method: 'POST', body: q });
   el.value = '';
   toast(isOtp ? 'Code sent & copied on PC' : 'Notification sent to Notch');
 }
 async function sendTestCode() {
-  const q = new URLSearchParams({ code: '482910', sender: 'Google', source: 'Gmail', tok });
-  await fetch('/ios/api/otp?' + q.toString(), { method: 'POST' });
+  const q = new URLSearchParams({ code: '482910', sender: 'Google', source: 'Gmail' });
+  await deckFetch('/ios/api/otp', { method: 'POST', body: q });
   toast('Test code 482910 sent to Notch!');
 }
 function copyShortcutUrl() {
-  const url = `${location.origin}/ios/api/otp?tok=${encodeURIComponent(tok)}&sender=iPhone&text=`;
+  const url = `${location.origin}/ios/api/otp?shortcut=${shortcutKey}&sender=iPhone&text=`;
   copyText(url);
 }
 
 /* API Helper + Pairing */
 async function act(cmd, val = '', extra = '') {
   try {
-    const q = new URLSearchParams({ cmd, val, extra, tok });
-    const r = await fetch('/ios/api/action?' + q.toString(), { method: 'POST' });
+    const q = new URLSearchParams({ cmd, val, extra });
+    const r = await deckFetch('/ios/api/action', { method: 'POST', body: q });
     setTimeout(pollState, 110);
     return await r.json();
   } catch { return { ok: false }; }
 }
 async function submitPin() {
   const pin = document.getElementById('pinInput').value.trim();
-  const r = await fetch('/ios/api/pair?pin=' + encodeURIComponent(pin), { method: 'POST' });
+  const r = await fetch('/ios/api/pair', { method: 'POST', body: new URLSearchParams({pin}) });
   const j = await r.json().catch(() => ({}));
   if (j.ok && j.token) {
     tok = j.token; localStorage.setItem('op_ios_tok', tok);
-    const ml = document.getElementById('manifestLink');
-    if (ml) ml.href = '/ios/manifest.json?tok=' + encodeURIComponent(tok);
     document.getElementById('pinOverlay').classList.remove('open');
     pollState();
   } else {
@@ -2426,7 +2420,7 @@ async function pollState() {
   const ctrl = new AbortController();
   const tid = setTimeout(() => ctrl.abort(), 3500);
   try {
-    const res = await fetch('/ios/api/state?tok=' + encodeURIComponent(tok), { cache: 'no-store', signal: ctrl.signal });
+    const res = await deckFetch('/ios/api/state', { cache: 'no-store', signal: ctrl.signal });
     if (res.status === 401) {
       document.getElementById('topDot').className = 'status-dot off';
       document.getElementById('topStatus').textContent = 'Pair PC';
@@ -2543,7 +2537,8 @@ async function pollState() {
     }
 
     document.getElementById('pairedSummary').textContent = `Paired: ${st.pcName} (${st.ip}:${st.port}) · MAC ${st.mac}`;
-    document.getElementById('shortcutUrl').textContent = `${location.origin}/ios/api/otp?tok=${tok}&sender=iPhone&text=`;
+    shortcutKey = st.shortcutKey || '';
+    document.getElementById('shortcutUrl').textContent = `${location.origin}/ios/api/otp?shortcut=${shortcutKey}&sender=iPhone&text=`;
   } catch {
     document.getElementById('topDot').className = 'status-dot off';
     const b = document.getElementById('bannerNotice');
@@ -2554,8 +2549,12 @@ async function pollState() {
     pollInFlight = false;
   }
 }
-pollState();
-setInterval(pollState, 1000);
+if (qrPin) {
+  document.getElementById('pinInput').value = qrPin;
+  submitPin();
+} else pollState();
+setInterval(() => { if (!document.hidden) pollState(); }, 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollState(); });
 </script>
 </body>
 </html>
@@ -2679,7 +2678,7 @@ select.btn{appearance:none;padding-right:12px}
 <body>
 <div id='stage'><img id='screenImg' alt='PC Display'></div>
 <div id='bar'>
-  <button class='btn' onclick=""window.location.href='/ios?tok='+encodeURIComponent(TOK)"">Deck</button>
+  <button class='btn' onclick=""window.location.href='/ios'"">Deck</button>
   <select class='btn' id='monSel' onchange='monIdx=+this.value;syncPhoneGeometry();'></select>
   <button class='btn' id='fitBtn' onclick='toggleFit()'>Fit</button>
   <button class='btn' id='qualBtn' onclick='toggleQual()'>Smooth</button>
@@ -2689,6 +2688,7 @@ select.btn{appearance:none;padding-right:12px}
 </div>
 <button id='toggleBar' onclick=""document.getElementById('bar').classList.toggle('hidden')"">&#8943;</button>
 <script>
+function monitorFetch(path) { return fetch(path, {headers: {Authorization: 'Bearer ' + TOK}}); }
 const TOK = '" + safeTok + @"' || localStorage.getItem('op_ios_tok') || '';
 let monIdx = 0, sharp = false, touchOn = true, fillMode = false, running = true;
 let frames = 0, lastFpsAt = performance.now(), prevObjUrl = null;
@@ -2701,13 +2701,13 @@ async function syncPhoneGeometry(){
     const pw = Math.round(window.innerWidth * dpr);
     const ph = Math.round(window.innerHeight * dpr);
     const portrait = ph > pw ? 1 : 0;
-    await fetch(`/ios/api/monitor/resize?m=${monIdx}&pw=${pw}&ph=${ph}&portrait=${portrait}&tok=${encodeURIComponent(TOK)}`);
+    await monitorFetch(`/ios/api/monitor/resize?m=${monIdx}&pw=${pw}&ph=${ph}&portrait=${portrait}`);
   }catch(e){}
 }
 
 async function loadMonitors(){
   try{
-    const r = await fetch('/ios/api/monitor/list?tok='+encodeURIComponent(TOK));
+    const r = await monitorFetch('/ios/api/monitor/list');
     const d = await r.json();
     const sel = document.getElementById('monSel');
     sel.innerHTML = '';
@@ -2750,7 +2750,7 @@ async function loop(){
     try{
       const w = sharp ? 1600 : 1120;
       const q = sharp ? 78 : 62;
-      const resp = await fetch(`/ios/api/monitor/frame?m=${monIdx}&w=${w}&q=${q}&tok=${encodeURIComponent(TOK)}&t=${Date.now()}`);
+      const resp = await monitorFetch(`/ios/api/monitor/frame?m=${monIdx}&w=${w}&q=${q}&t=${Date.now()}`);
       if(resp.ok){
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
@@ -2784,7 +2784,7 @@ img.addEventListener('pointerdown', e=>{
   dragging = true;
   try{ img.setPointerCapture(e.pointerId); }catch(_){}
   const p = normCoords(e);
-  fetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${p.nx.toFixed(4)}&ny=${p.ny.toFixed(4)}&act=down&tok=${encodeURIComponent(TOK)}`).catch(()=>{});
+  monitorFetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${p.nx.toFixed(4)}&ny=${p.ny.toFixed(4)}&act=down`).catch(()=>{});
 });
 img.addEventListener('pointermove', e=>{
   if(!touchOn || !dragging) return;
@@ -2792,13 +2792,13 @@ img.addEventListener('pointermove', e=>{
   if(now - lastMoveSent < 28) return;
   lastMoveSent = now;
   const p = normCoords(e);
-  fetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${p.nx.toFixed(4)}&ny=${p.ny.toFixed(4)}&act=move&tok=${encodeURIComponent(TOK)}`).catch(()=>{});
+  monitorFetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${p.nx.toFixed(4)}&ny=${p.ny.toFixed(4)}&act=move`).catch(()=>{});
 });
 function endDrag(e){
   if(!dragging) return;
   dragging = false;
   const p = normCoords(e);
-  fetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${p.nx.toFixed(4)}&ny=${p.ny.toFixed(4)}&act=up&tok=${encodeURIComponent(TOK)}`).catch(()=>{});
+  monitorFetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${p.nx.toFixed(4)}&ny=${p.ny.toFixed(4)}&act=up`).catch(()=>{});
 }
 img.addEventListener('pointerup', endDrag);
 img.addEventListener('pointercancel', endDrag);

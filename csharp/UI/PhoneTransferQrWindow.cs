@@ -36,6 +36,14 @@ namespace OpenPixel.UI
         // 0 = Link PC / Send Files, 1 = Android App, 2 = iOS App (Wi-Fi PWA)
         private int _qrTab = 0;
 
+        private void SelectTab(int tab)
+        {
+            _qrTab = tab;
+            if (_mode == PhoneQrMode.SendFiles)
+                LocalNetworkServers.SetShelfSharing(_state, tab == 0);
+            RenderNow();
+        }
+
         public static void ShowFor(
             GlobalAppState state, Rectangle? islandScreenRect = null,
             PhoneQrMode mode = PhoneQrMode.SendFiles, bool startOnAppDownload = false)
@@ -43,6 +51,7 @@ namespace OpenPixel.UI
             if (state == null) return;
             try
             {
+                LocalNetworkServers.SetShelfSharing(state, mode == PhoneQrMode.SendFiles && !startOnAppDownload);
                 if (_active != null && !_active.IsDisposed)
                 {
                     _active._mode = mode;
@@ -74,7 +83,7 @@ namespace OpenPixel.UI
             {
                 if (_active != null && !_active.IsDisposed)
                 {
-                    _active.Hide();
+                    _active.ClosePopover();
                 }
             }
             catch { }
@@ -143,7 +152,7 @@ namespace OpenPixel.UI
 
         private void ClosePopover()
         {
-            lock (_state.SyncRoot) _state.SendToPhoneQrActive = false;
+            LocalNetworkServers.SetShelfSharing(_state, false);
             Hide();
         }
 
@@ -222,9 +231,9 @@ namespace OpenPixel.UI
                 _renderer.DrawTextStr(isPairMode ? "Link PC" : "Send Files", primaryTab, 8.7f, _qrTab == 0, _qrTab == 0 ? activeInk : textMuted, hAlign: StringAlignment.Center);
                 _renderer.DrawTextStr("Android App", androidTab, 8.7f, _qrTab == 1, _qrTab == 1 ? activeInk : textMuted, hAlign: StringAlignment.Center);
                 _renderer.DrawTextStr("iOS App", iosTab, 8.7f, _qrTab == 2, _qrTab == 2 ? activeInk : textMuted, hAlign: StringAlignment.Center);
-                _renderer.AddHitRegion("qr-mode-files", primaryTab, () => { _qrTab = 0; RenderNow(); });
-                _renderer.AddHitRegion("qr-mode-android", androidTab, () => { _qrTab = 1; RenderNow(); });
-                _renderer.AddHitRegion("qr-mode-ios", iosTab, () => { _qrTab = 2; RenderNow(); });
+                _renderer.AddHitRegion("qr-mode-files", primaryTab, () => SelectTab(0));
+                _renderer.AddHitRegion("qr-mode-android", androidTab, () => SelectTab(1));
+                _renderer.AddHitRegion("qr-mode-ios", iosTab, () => SelectTab(2));
 
                 // White-backed QR card framed by 4 crisp corner brackets
                 float qrCardSize = 180.0f;
@@ -264,9 +273,9 @@ namespace OpenPixel.UI
                     _renderer.DrawTextStr("Scan with your iPhone Camera to launch OpenPixel over Wi-Fi.",
                         new RectangleF(20, ty, lw - 40, 36), 11.0f, true, textPrimary, noWrap: false);
                     ty += 38.0f;
-                    int iosPort = _state.Settings.PcDeckPort > 0 ? _state.Settings.PcDeckPort : 47824;
+                    int iosPort = _state.Settings.PcDeckTlsPort > 0 ? _state.Settings.PcDeckTlsPort : 47825;
                     string ipShow = string.IsNullOrWhiteSpace(_state.LocalPrivateIp) ? "127.0.0.1" : _state.LocalPrivateIp;
-                    _renderer.DrawTextStr($"http://{ipShow}:{iosPort}/ios", new RectangleF(20, ty, lw - 40, 18), 9.0f, true, theme.Accent, mono: true);
+                    _renderer.DrawTextStr($"https://{ipShow}:{iosPort}/ios", new RectangleF(20, ty, lw - 40, 18), 9.0f, true, theme.Accent, mono: true);
                     ty += 22.0f;
                     _renderer.DrawTextStr("In Safari, tap Share -> Add to Home Screen to install it as an app. Same Wi-Fi required.",
                         new RectangleF(20, ty, lw - 40, 38), 9.0f, false, textMuted, noWrap: false);
@@ -280,8 +289,7 @@ namespace OpenPixel.UI
                     {
                         try
                         {
-                            int p = _state.Settings.PcDeckPort > 0 ? _state.Settings.PcDeckPort : 47824;
-                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"http://127.0.0.1:{p}/ios")
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"{IosDeckWebApp.BuildIosUrl(_state)}")
                             {
                                 UseShellExecute = true
                             });
@@ -455,7 +463,7 @@ namespace OpenPixel.UI
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) _renderer.Dispose();
+            if (disposing) { LocalNetworkServers.SetShelfSharing(_state, false); _renderer.Dispose(); }
             base.Dispose(disposing);
         }
     }
