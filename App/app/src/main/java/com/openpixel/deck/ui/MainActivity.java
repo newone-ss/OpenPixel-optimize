@@ -73,7 +73,7 @@ public final class MainActivity extends Activity {
     private PinnedDeckClient client;
     private ExecutorService pollExecutor;
     private ExecutorService cmdExecutor;
-    private ExecutorService padUdpExecutor;
+    private ExecutorService padExecutor;
     private Handler uiHandler;
 
     // Coalesced zero-lag UDP trackpad state (impossible to backlog or drift)
@@ -211,13 +211,13 @@ public final class MainActivity extends Activity {
     private void schedulePadFlush() {
         if (!store.isPaired()) return;
         if (!padFlushScheduled.compareAndSet(false, true)) return;
-        padUdpExecutor.execute(() -> {
+        padExecutor.execute(() -> {
             int dx = pendingPadDx.getAndSet(0);
             int dy = pendingPadDy.getAndSet(0);
             int sc = pendingPadScroll.getAndSet(0);
             try {
-                if (dx != 0 || dy != 0) client.sendPadUdp("move|" + dx + "|" + dy);
-                if (sc != 0) client.sendPadUdp("scroll|" + sc);
+                if (dx != 0 || dy != 0) client.sendPadEvent("move|" + dx + "|" + dy);
+                if (sc != 0) client.sendPadEvent("scroll|" + sc);
             } catch (Exception ignored) {
             } finally {
                 padFlushScheduled.set(false);
@@ -236,7 +236,7 @@ public final class MainActivity extends Activity {
         client = new PinnedDeckClient(this, store);
         pollExecutor = Executors.newSingleThreadExecutor();
         cmdExecutor = Executors.newFixedThreadPool(3);
-        padUdpExecutor = Executors.newSingleThreadExecutor();
+        padExecutor = Executors.newSingleThreadExecutor();
         uiHandler = new Handler(Looper.getMainLooper());
 
         buildUi();
@@ -980,8 +980,7 @@ public final class MainActivity extends Activity {
                     Toast.makeText(this, "Downloading " + sf.name + "...", Toast.LENGTH_SHORT).show();
                     cmdExecutor.execute(() -> {
                         try {
-                            byte[] bytes = client.downloadShelfFile(sf.index);
-                            boolean saved = saveBytesToDownloads(sf.name, bytes, sf.isImage);
+                            boolean saved = saveToDownloads(sf.name, sf.index, sf.isImage);
                             runOnUiThread(() -> Toast.makeText(this,
                                     saved ? ("Saved to Downloads: " + sf.name) : "Could not save file",
                                     Toast.LENGTH_SHORT).show());
@@ -1001,32 +1000,43 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
-    private boolean saveBytesToDownloads(String fileName, byte[] data, boolean isImage) {
+    private boolean saveToDownloads(String fileName, int index, boolean isImage) throws Exception {
+        if (fileName == null || fileName.trim().isEmpty() || fileName.contains("/") ||
+                fileName.contains("\\") || fileName.equals(".") || fileName.equals("..")) return false;
+        android.net.Uri pending = null;
+        java.io.File partial = null;
         try {
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 android.content.ContentValues cv = new android.content.ContentValues();
                 cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
                 cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, isImage ? "image/*" : "application/octet-stream");
                 cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/OpenPixel");
-                android.net.Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                if (uri == null) return false;
-                try (java.io.OutputStream os = getContentResolver().openOutputStream(uri)) {
+                cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
+                pending = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (pending == null) return false;
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(pending)) {
                     if (os == null) return false;
-                    os.write(data);
+                    client.downloadShelfFile(index, os);
                 }
-                return true;
+                cv.clear();
+                cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
+                if (getContentResolver().update(pending, cv, null, null) == 0) return false;
+                pending = null;
             } else {
                 java.io.File dir = new java.io.File(android.os.Environment.getExternalStoragePublicDirectory(
                         android.os.Environment.DIRECTORY_DOWNLOADS), "OpenPixel");
                 dir.mkdirs();
-                java.io.File out = new java.io.File(dir, fileName);
-                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
-                    fos.write(data);
+                partial = java.io.File.createTempFile("download-", ".part", dir);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(partial)) {
+                    client.downloadShelfFile(index, fos);
                 }
-                return true;
+                if (!partial.renameTo(new java.io.File(dir, fileName))) return false;
+                partial = null;
             }
-        } catch (Exception ignored) {
-            return false;
+            return true;
+        } finally {
+            if (pending != null) getContentResolver().delete(pending, null, null);
+            if (partial != null) partial.delete();
         }
     }
 
@@ -1086,10 +1096,10 @@ public final class MainActivity extends Activity {
                 pendingPadScroll.addAndGet(dy);
                 schedulePadFlush();
             }
-            @Override public void onLeftClick() { padUdpExecutor.execute(() -> client.sendPadUdp("lclick")); }
-            @Override public void onRightClick() { padUdpExecutor.execute(() -> client.sendPadUdp("rclick")); }
-            @Override public void onDragStart() { padUdpExecutor.execute(() -> client.sendPadUdp("drag_start")); }
-            @Override public void onDragEnd() { padUdpExecutor.execute(() -> client.sendPadUdp("drag_end")); }
+            @Override public void onLeftClick() { padExecutor.execute(() -> client.sendPadEvent("lclick")); }
+            @Override public void onRightClick() { padExecutor.execute(() -> client.sendPadEvent("rclick")); }
+            @Override public void onDragStart() { padExecutor.execute(() -> client.sendPadEvent("drag_start")); }
+            @Override public void onDragEnd() { padExecutor.execute(() -> client.sendPadEvent("drag_end")); }
             @Override public void onRelease() {
                 // Immediately drop any residual deltas when finger lifts -> zero drift!
                 pendingPadDx.set(0);
@@ -1113,7 +1123,7 @@ public final class MainActivity extends Activity {
         Button btnLeftClick = makeActionBtn("Left", Color.argb(40, 255, 255, 255), Color.WHITE);
         btnLeftClick.setBackground(pillDrawable(Color.argb(40, 255, 255, 255), Color.argb(48, 255, 255, 255), 16));
         btnLeftClick.setMinHeight(Math.round(dp(50)));
-        btnLeftClick.setOnClickListener(v -> padUdpExecutor.execute(() -> client.sendPadUdp("lclick")));
+        btnLeftClick.setOnClickListener(v -> padExecutor.execute(() -> client.sendPadEvent("lclick")));
         LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(0, Math.round(dp(50)), 1f);
         lcLp.rightMargin = Math.round(dp(8));
         clickRow.addView(btnLeftClick, lcLp);
@@ -1121,7 +1131,7 @@ public final class MainActivity extends Activity {
         Button btnRightClick = makeActionBtn("Right", Color.argb(40, 255, 255, 255), Color.WHITE);
         btnRightClick.setBackground(pillDrawable(Color.argb(40, 255, 255, 255), Color.argb(48, 255, 255, 255), 16));
         btnRightClick.setMinHeight(Math.round(dp(50)));
-        btnRightClick.setOnClickListener(v -> padUdpExecutor.execute(() -> client.sendPadUdp("rclick")));
+        btnRightClick.setOnClickListener(v -> padExecutor.execute(() -> client.sendPadEvent("rclick")));
         LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(0, Math.round(dp(50)), 1f);
         rcLp.rightMargin = Math.round(dp(8));
         clickRow.addView(btnRightClick, rcLp);
@@ -1944,9 +1954,9 @@ public final class MainActivity extends Activity {
         btnWake.setLabelSizeSp(12.5f);
         btnWake.setMinHeightDp(44f);
         btnWake.setOnActionListener(() -> cmdExecutor.execute(() -> {
-            boolean udpOk = client.sendWakeUdp();
+            boolean wakeOk = client.sendWake();
             boolean wolOk = WakeOnLanSender.sendMagicPacket(store.getMacAddress());
-            boolean ok = udpOk || wolOk;
+            boolean ok = wakeOk || wolOk;
             runOnUiThread(() -> Toast.makeText(this,
                     ok ? "Wake signal sent to PC" : "Pair with your PC first",
                     Toast.LENGTH_SHORT).show());
@@ -2723,7 +2733,7 @@ public final class MainActivity extends Activity {
         uiHandler.removeCallbacks(pollRunnable);
         pollExecutor.shutdownNow();
         cmdExecutor.shutdownNow();
-        padUdpExecutor.shutdownNow();
+        padExecutor.shutdownNow();
         super.onDestroy();
     }
 }

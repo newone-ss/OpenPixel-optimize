@@ -375,9 +375,11 @@ public final class DeckJvmTestRunner {
                         }
                     } else {
                         String decodedTarget = URLDecoder.decode(target, StandardCharsets.UTF_8.name());
-                        if (!pairedActive[0] || !decodedTarget.contains("token=" + activeToken)) {
+                        if (!pairedActive[0] || !raw.contains("Authorization: Bearer " + activeToken + "\r\n") || target.contains(activeToken)) {
                             status = "401 Unauthorized";
                             body = "{\"error\":\"Device not paired or revoked\"}";
+                        } else if (target.startsWith("/deck/shelf/file?idx=0")) {
+                            body = "shelf fixture";
                         } else if (target.startsWith("/deck/state")) {
                             JSONArray apps = new JSONArray();
                             for (int i = 0; i < 6; i++) {
@@ -462,6 +464,19 @@ public final class DeckJvmTestRunner {
         } catch (Exception ignored) { }
 
         Context ctx = new Context();
+        var prefs = ctx.getSharedPreferences("np_deck_secure_v1", Context.MODE_PRIVATE);
+        prefs.edit().putString("enc_pairing_blob", "PLAIN:legacy").commit();
+        SecurePairingStore isolated = new SecurePairingStore(ctx);
+        check("Discard legacy plaintext credentials", prefs.getString("enc_pairing_blob", "").isEmpty());
+        Provider provider = Security.getProvider("AndroidKeyStore");
+        Security.removeProvider("AndroidKeyStore");
+        try {
+            isolated.savePairing("fixture", "127.0.0.1", 47825, "fixture", "", "", "");
+            check("Keystore unavailable must reject pairing", false);
+        } catch (IllegalStateException expected) {
+            check("Keystore failure leaves no plaintext pairing", !isolated.isPaired() &&
+                    prefs.getString("enc_pairing_blob", "").isEmpty());
+        } finally { Security.addProvider(provider); }
         // 127.0.0.1 little-endian = (1<<24) | 127 = 0x0100007F
         ctx.registerSystemService(Context.WIFI_SERVICE, new WifiManager(0x0100007F));
         SecurePairingStore store = new SecurePairingStore(ctx);
@@ -478,6 +493,8 @@ public final class DeckJvmTestRunner {
         }
 
         // TLS pinning mismatch rejection
+        check("Pairing requires a certificate fingerprint",
+                !client.pairWithPc("127.0.0.1", tlsPort, "123456", "").ok);
         PinnedDeckClient.PairOutcome badPin = client.pairWithPc(
                 "127.0.0.1", tlsPort, "123456",
                 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
@@ -498,6 +515,10 @@ public final class DeckJvmTestRunner {
         check("SecurePairingStore AES-GCM persists & decrypts token and pinned cert",
                 reloaded.isPaired() && activeToken.equals(reloaded.getToken()) && realFp.equals(reloaded.getCertFingerprint()));
 
+        java.io.ByteArrayOutputStream file = new java.io.ByteArrayOutputStream();
+        client.downloadShelfFile(0, file);
+        check("Streaming authenticated shelf download", "shelf fixture".equals(file.toString("UTF-8")));
+
         // Fetch state & commands
         PinnedDeckClient.PcState st = client.fetchState();
         check("fetchState parses PC stats, media session, and app slots",
@@ -510,6 +531,8 @@ public final class DeckJvmTestRunner {
         client.sendMediaAction("a=seek&v=45");
         client.sendMediaAction("a=mute");
         client.launchAppSlot(0);
+        client.sendPadEvent("move|2|3");
+        check("Pad events use authenticated TLS", hasReq(recordedRequests, "/deck/pad?a=move&dx=2&dy=3"));
         client.addAppSlot("Calc", "calc.exe");
         client.sendModeAction("slide_start");
         client.sendPowerAction("lock");

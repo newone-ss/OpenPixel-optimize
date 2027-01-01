@@ -105,9 +105,13 @@ public final class SecurePairingStore {
 
     private synchronized void load() {
         String blob = prefs.getString(KEY_BLOB, "");
+        if (blob.startsWith("PLAIN:")) {
+            forgetPc();
+            blob = "";
+        }
         if (!blob.isEmpty()) {
             try {
-                String json = blob.startsWith("PLAIN:") ? blob.substring(6) : decryptString(blob);
+                String json = decryptString(blob);
                 JSONObject o = new JSONObject(json);
                 token = o.optString("token", "");
                 pcIp = o.optString("pcIp", "");
@@ -152,14 +156,13 @@ public final class SecurePairingStore {
             o.put("pcName", pcName);
             o.put("keyFingerprint", keyFingerprint);
             String payload = o.toString();
-            String stored;
-            try {
-                stored = encryptString(payload);
-            } catch (Exception ksErr) {
-                stored = "PLAIN:" + payload;
-            }
-            prefs.edit().putString(KEY_BLOB, stored).commit();
-        } catch (Exception ignored) { }
+            String stored = encryptString(payload);
+            if (!prefs.edit().putString(KEY_BLOB, stored).commit())
+                throw new IllegalStateException("Could not save encrypted pairing");
+        } catch (Exception error) {
+            forgetPc();
+            throw new IllegalStateException("Secure pairing storage unavailable", error);
+        }
     }
 
     private synchronized void persistUiPrefs() {

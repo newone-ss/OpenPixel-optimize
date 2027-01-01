@@ -33,6 +33,11 @@ public class SharedPreferences {
             return this;
         }
 
+        public boolean commit() {
+            apply();
+            return true;
+        }
+
         public void apply() {
             synchronized (SharedPreferences.this) {
                 for (String r : removes) data.remove(r);

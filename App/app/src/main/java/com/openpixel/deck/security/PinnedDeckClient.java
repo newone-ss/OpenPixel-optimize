@@ -141,9 +141,6 @@ public final class PinnedDeckClient {
     private final SecurePairingStore store;
     private volatile String cachedFp = null;
     private volatile SSLSocketFactory cachedFactory = null;
-    private DatagramSocket padUdpSocket = null;
-    private final Object udpLock = new Object();
-
     public PinnedDeckClient(Context ctx, SecurePairingStore store) {
         this.appContext = ctx.getApplicationContext();
         this.store = store;
@@ -195,8 +192,9 @@ public final class PinnedDeckClient {
 
     private static final HostnameVerifier LAN_HOST_VERIFIER = (hostname, session) -> true;
 
-    private SSLSocketFactory getOrBuildPinnedSocketFactory(final String expectedFp, final String[] observedFpOut) throws Exception {
+    private synchronized SSLSocketFactory getOrBuildPinnedSocketFactory(final String expectedFp, final String[] observedFpOut) throws Exception {
         final String expectedLower = PairingUriParser.normalizeFingerprint(expectedFp);
+        if (expectedLower.length() != 64) throw new SecurityException("Missing certificate fingerprint");
         if (observedFpOut == null && !expectedLower.isEmpty() && expectedLower.equals(cachedFp) && cachedFactory != null) {
             return cachedFactory;
         }
@@ -218,6 +216,9 @@ public final class PinnedDeckClient {
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
         conn.setRequestMethod(method);
+        conn.setInstanceFollowRedirects(false);
+        if (observedFpOut == null && !pathAndQuery.startsWith("/deck/probe") && store.isPaired())
+            conn.setRequestProperty("Authorization", "Bearer " + store.getToken());
         conn.setDoInput(true);
         int code = conn.getResponseCode();
         InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
@@ -225,8 +226,12 @@ public final class PinnedDeckClient {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[2048];
         int r;
-        while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
-        conn.disconnect();
+        try (InputStream input = is) {
+            while ((r = input.read(buf)) > 0) {
+                if (bos.size() + r > 16 * 1024 * 1024) throw new IllegalStateException("Oversized response");
+                bos.write(buf, 0, r);
+            }
+        } finally { conn.disconnect(); }
         String body = new String(bos.toByteArray(), StandardCharsets.UTF_8);
         if (code == 401 || code == 403) {
             throw new SecurityException("HTTP " + code + ": " + body);
@@ -249,6 +254,10 @@ public final class PinnedDeckClient {
                     + "&os=" + osVer
                     + "&app=1.0.5";
             String normalizedExpected = PairingUriParser.normalizeFingerprint(expectedCertFp);
+            if (normalizedExpected.length() != 64) {
+                out.error = "Scan the PC QR or enter its certificate fingerprint.";
+                return out;
+            }
             String body = requestJson("POST", ip.trim(), port <= 0 ? 47825 : port, q,
                     normalizedExpected, 5000, 45000, observedFp);
             JSONObject obj = new JSONObject(body);
@@ -257,8 +266,7 @@ public final class PinnedDeckClient {
                 out.error = obj.optString("error", "Pairing rejected");
                 return out;
             }
-            String certFp = PairingUriParser.normalizeFingerprint(obj.optString("certFingerprint", observedFp[0]));
-            if (certFp.isEmpty()) certFp = PairingUriParser.normalizeFingerprint(observedFp[0]);
+            String certFp = normalizedExpected;
             store.savePairing(
                     obj.optString("token", ""),
                     ip.trim(),
@@ -386,9 +394,7 @@ public final class PinnedDeckClient {
 
     private String authedCall(String method, String pathPrefix) throws Exception {
         if (!store.isPaired()) throw new IllegalStateException("Not paired");
-        String sep = pathPrefix.contains("?") ? "&" : "?";
-        String tokEnc = URLEncoder.encode(store.getToken(), "UTF-8");
-        String query = pathPrefix + sep + "token=" + tokEnc;
+        String query = pathPrefix;
         String pinnedFp = PairingUriParser.normalizeFingerprint(store.getCertFingerprint());
         try {
             return requestJson(method, store.getPcIp(), store.getTlsPort(), query,
@@ -528,8 +534,7 @@ public final class PinnedDeckClient {
     public boolean unpairWithPc() {
         if (!store.isPaired()) return false;
         try {
-            String tokEnc = URLEncoder.encode(store.getToken(), "UTF-8");
-            String query = "/deck/unpair?token=" + tokEnc;
+            String query = "/deck/unpair";
             String fp = PairingUriParser.normalizeFingerprint(store.getCertFingerprint());
             String resp = requestJson("POST", store.getPcIp(), store.getTlsPort(), query, fp, 1200, 1500, null);
             JSONObject obj = new JSONObject(resp);
@@ -539,20 +544,15 @@ public final class PinnedDeckClient {
         }
     }
 
-    public void sendPadUdp(String pipePayload) {
+    public void sendPadEvent(String payload) {
         if (!store.isPaired()) return;
-        String ip = store.getPcIp();
-        String tok = store.getToken();
-        if (ip == null || ip.isEmpty() || tok == null || tok.isEmpty()) return;
+        String[] parts = payload.split("\\|");
         try {
-            byte[] data = ("PAD|" + tok + "|" + pipePayload).getBytes(StandardCharsets.UTF_8);
-            InetAddress addr = InetAddress.getByName(ip);
-            synchronized (udpLock) {
-                if (padUdpSocket == null || padUdpSocket.isClosed()) {
-                    padUdpSocket = new DatagramSocket();
-                }
-                padUdpSocket.send(new DatagramPacket(data, data.length, addr, 47826));
-            }
+            String q = "a=" + parts[0];
+            if (parts.length == 3) q += "&dx=" + Integer.parseInt(parts[1]) + "&dy=" + Integer.parseInt(parts[2]);
+            else if (parts.length == 2) q += "&dy=" + Integer.parseInt(parts[1]);
+            requestJson("POST", store.getPcIp(), store.getTlsPort(), "/deck/pad?" + q,
+                    store.getCertFingerprint(), 800, 1000, null);
         } catch (Exception ignored) { }
     }
 
@@ -613,61 +613,9 @@ public final class PinnedDeckClient {
         authedCall("POST", "/deck/mode?a=" + URLEncoder.encode(action, "UTF-8"));
     }
 
-    private byte[] requestBytes(String pathAndQuery) throws Exception {
-        String pinnedFp = PairingUriParser.normalizeFingerprint(store.getCertFingerprint());
+    public boolean sendWake() {
         try {
-            return requestBytesRaw(store.getPcIp(), store.getTlsPort(), pathAndQuery, pinnedFp);
-        } catch (SecurityException se) {
-            throw se;
-        } catch (Exception netEx) {
-            if (rediscoverPcIp()) {
-                return requestBytesRaw(store.getPcIp(), store.getTlsPort(), pathAndQuery, pinnedFp);
-            }
-            throw netEx;
-        }
-    }
-
-    private byte[] requestBytesRaw(String ip, int port, String pathAndQuery, String expectedFp) throws Exception {
-        URL url = new URL("https://" + ip + ":" + port + pathAndQuery);
-        HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
-        conn.setSSLSocketFactory(getOrBuildPinnedSocketFactory(expectedFp, null));
-        conn.setHostnameVerifier(LAN_HOST_VERIFIER);
-        conn.setConnectTimeout(2500);
-        conn.setReadTimeout(5000);
-        conn.setRequestMethod("GET");
-        conn.setDoInput(true);
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        if (is != null) {
-            byte[] buf = new byte[8192];
-            int r;
-            while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
-        }
-        conn.disconnect();
-        byte[] data = bos.toByteArray();
-        if (code < 200 || code >= 300) {
-            throw new IllegalStateException("HTTP " + code + ": " + new String(data, StandardCharsets.UTF_8));
-        }
-        return data;
-    }
-
-    public boolean sendWakeUdp() {
-        if (!store.isPaired()) return false;
-        String ip = store.getPcIp();
-        String tok = store.getToken();
-        if (ip == null || ip.isEmpty() || tok == null || tok.isEmpty()) return false;
-        try {
-            byte[] data = ("WAKE|" + tok).getBytes(StandardCharsets.UTF_8);
-            InetAddress addr = InetAddress.getByName(ip);
-            synchronized (udpLock) {
-                if (padUdpSocket == null || padUdpSocket.isClosed()) {
-                    padUdpSocket = new DatagramSocket();
-                }
-                for (int i = 0; i < 3; i++) {
-                    padUdpSocket.send(new DatagramPacket(data, data.length, addr, 47826));
-                }
-            }
+            authedCall("POST", "/deck/wake");
             return true;
         } catch (Exception ignored) { return false; }
     }
@@ -688,32 +636,37 @@ public final class PinnedDeckClient {
         authedCall("POST", "/deck/media?a=test_audio");
     }
 
-    public byte[] downloadShelfFile(int index) throws Exception {
+    public void downloadShelfFile(int index, java.io.OutputStream destination) throws Exception {
         if (!store.isPaired()) throw new IllegalStateException("Not paired");
         String ip = store.getPcIp();
         int port = store.getTlsPort();
         String fp = PairingUriParser.normalizeFingerprint(store.getCertFingerprint());
-        String tok = URLEncoder.encode(store.getToken(), "UTF-8");
-        URL url = new URL("https://" + ip + ":" + port + "/deck/shelf/file?idx=" + index + "&token=" + tok);
+        URL url = new URL("https://" + ip + ":" + port + "/deck/shelf/file?idx=" + index);
         HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestProperty("Authorization", "Bearer " + store.getToken());
         conn.setSSLSocketFactory(getOrBuildPinnedSocketFactory(fp, null));
         conn.setHostnameVerifier(LAN_HOST_VERIFIER);
         conn.setConnectTimeout(3500);
         conn.setReadTimeout(12000);
         conn.setRequestMethod("GET");
         conn.setDoInput(true);
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 300) {
-            conn.disconnect();
-            throw new IllegalStateException("HTTP " + code);
-        }
-        InputStream is = conn.getInputStream();
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int r;
-        while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
-        conn.disconnect();
-        return bos.toByteArray();
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) throw new IllegalStateException("HTTP " + code);
+            long remaining = conn.getContentLengthLong();
+            if (remaining < 0 || remaining > 512L * 1024 * 1024)
+                throw new java.io.IOException("Invalid download length");
+            try (InputStream input = conn.getInputStream()) {
+                byte[] buffer = new byte[65536];
+                while (remaining > 0) {
+                    int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                    if (count < 0) throw new java.io.EOFException("Incomplete download");
+                    destination.write(buffer, 0, count);
+                    remaining -= count;
+                }
+            }
+        } finally { conn.disconnect(); }
     }
 
     public void sendPowerAction(String action) throws Exception {
