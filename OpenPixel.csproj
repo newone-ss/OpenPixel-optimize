@@ -4,6 +4,8 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <WindowsSdkPackageVersion>10.0.19041.57</WindowsSdkPackageVersion>
     <RollForward>LatestMajor</RollForward>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <UpdateRepository Condition="'$(UpdateRepository)' == ''">JustNightt/OpenPixel</UpdateRepository>
     <UseWindowsForms>true</UseWindowsForms>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>disable</Nullable>
@@ -32,6 +34,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Avoid per-method profile instrumentation in this long-lived desktop process. -->
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredPGO" Value="false" />
     <Compile Include="csharp\**\*.cs" />
     <Compile Remove="tests\**" />
     <None Remove="tests\**" />
@@ -55,7 +59,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
-    <PackageReference Include="SkiaSharp" Version="*" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
     <PackageReference Include="System.Management" Version="10.0.2" />
   </ItemGroup>
 
@@ -68,7 +72,7 @@
     <MakeDir Directories="$(IntermediateOutputPath)" />
     <WriteLinesToFile
       File="$(AppVersionGeneratedFile)"
-      Lines="// &lt;auto-generated/&gt; generated from version.txt;namespace OpenPixel.Core;{;    internal static class AppVersion;    {;        public const string Value = &quot;$(AppVersion)&quot;%3B;    };;}"
+      Lines="// &lt;auto-generated/&gt; generated from version.txt;namespace OpenPixel.Core;{;    internal static class AppVersion;    {;        public const string Value = &quot;$(AppVersion)&quot;%3B;        public const string UpdateRepository = &quot;$(UpdateRepository)&quot;%3B;        public const string SigningCertificate = &quot;$(SigningCertificate)&quot;%3B;    };;}"
       Overwrite="true"
       WriteOnlyWhenDifferent="true" />
     <ItemGroup>
@@ -79,8 +83,7 @@
 
   <!-- Keep the runnable OpenPixel.exe in the repository root identical to every
        Release build (apphost + its runtime files must sit next to the exe).
-       A running OpenPixel holds these files open, so the build closes it and
-       retries: after every Release build the root copies are the new ones. -->
+       A running copy may hold files open. Report the lock without terminating user apps. -->
   <Target Name="RefreshRootExecutable" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' and '$(SkipRootRefresh)' != 'true'">
     <PropertyGroup>
       <RootAppDir>$(MSBuildProjectDirectory)\</RootAppDir>
@@ -116,10 +119,7 @@
 
     <Message Condition="'$(_RootAppNeedsRefresh)' == 'true'" Importance="high" Text="Replacing root OpenPixel.exe with the new build." />
 
-    <!-- Stale copies mean the app is running: close it so the files can be written. -->
-    <Exec Condition="'$(_RootAppNeedsRefresh)' == 'true'" Command="taskkill /F /IM OpenPixel.exe" IgnoreExitCode="true" ContinueOnError="WarnAndContinue" StandardOutputImportance="low" StandardErrorImportance="low" />
-
-    <!-- Retries cover the moment while a terminated app releases its handles. -->
+    <!-- Retry transient file locks. -->
     <Copy Condition="'$(_RootAppNeedsRefresh)' == 'true'" SourceFiles="@(RootAppFiles)" DestinationFolder="$(MSBuildProjectDirectory)" Retries="10" RetryDelayMilliseconds="300" />
 
     <GetFileHash Files="@(RootAppFilesAtRoot)" Algorithm="SHA256" Condition="Exists('$(RootAppDir)OpenPixel.dll')">
