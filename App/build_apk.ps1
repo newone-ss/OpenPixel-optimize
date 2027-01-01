@@ -15,6 +15,7 @@ $VersionCode = if ($IsDevBuild) { $BaseCode + 1 } else { $BaseCode }
 $DisplayVersionName = if ($IsDevBuild) { "$AppVersion-dev.$VersionCode" } else { $AppVersion }
 
 $SdkRoot = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+if ($env:ANDROID_HOME) { $SdkRoot = $env:ANDROID_HOME }
 $BuildTools = Join-Path $SdkRoot "build-tools\36.0.0"
 $AndroidJar = Join-Path $SdkRoot "platforms\android-37.0\android.jar"
 $JavaBin = "C:\Program Files\Android\Android Studio\jbr\bin"
@@ -123,7 +124,10 @@ $KeystoreDir = Join-Path $AppRoot "keystore"
 New-Item -ItemType Directory -Force -Path $KeystoreDir | Out-Null
 $Keystore = Join-Path $KeystoreDir "openpixel-deck.keystore"
 $LegacyKeystore = Join-Path $BuildDir "debug.keystore"
-if (-not (Test-Path $Keystore)) {
+if ($Release) {
+    if (!$env:OPENPIXEL_APK_KEYSTORE -or !$env:OPENPIXEL_APK_PASSWORD) { throw "Provide release keystore and password" }
+    $Keystore = $env:OPENPIXEL_APK_KEYSTORE
+} elseif (-not (Test-Path $Keystore)) {
     if (Test-Path $LegacyKeystore) {
         Copy-Item -Force $LegacyKeystore $Keystore
     } else {
@@ -132,7 +136,8 @@ if (-not (Test-Path $Keystore)) {
 }
 
 Write-Host "[6/6] Signing & verifying APK..."
-& $ApkSigner sign --ks $Keystore --ks-pass pass:android --key-pass pass:android --out $FinalApk $AlignedApk
+$passSource = if ($Release) { "env:OPENPIXEL_APK_PASSWORD" } else { "pass:android" }
+& $ApkSigner sign --ks $Keystore --ks-pass $passSource --key-pass $passSource --out $FinalApk $AlignedApk
 if ($LASTEXITCODE -ne 0) { throw "apksigner sign failed" }
 
 & $ApkSigner verify --print-certs $FinalApk

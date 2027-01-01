@@ -119,6 +119,10 @@ public final class ApkAutoUpdater {
                     if (!part.renameTo(target)) return;
                 }
 
+                if (!trustedUpdate(ctx, target)) {
+                    target.delete();
+                    throw new SecurityException("APK publisher, package or version mismatch");
+                }
                 if (cb != null) cb.onUpdateReady(tag, target);
             } catch (Exception ex) {
                 if (cb != null) cb.onError(ex.getMessage());
@@ -132,8 +136,21 @@ public final class ApkAutoUpdater {
      * On Android 12+, USER_ACTION_NOT_REQUIRED enables automatic in-place self-updates once
      * 'Install unknown apps' is enabled.
      */
+    private static boolean trustedUpdate(Context context, File apk) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            PackageInfo installed = pm.getPackageInfo(context.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+            PackageInfo proposed = pm.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
+            return proposed != null && installed.packageName.equals(proposed.packageName)
+                    && proposed.getLongVersionCode() > installed.getLongVersionCode()
+                    && installed.signingInfo != null && proposed.signingInfo != null
+                    && java.util.Arrays.equals(installed.signingInfo.getApkContentsSigners(),
+                                               proposed.signingInfo.getApkContentsSigners());
+        } catch (Exception ignored) { return false; }
+    }
+
     public static void installApk(final Activity activity, final File apkFile) {
-        if (activity == null || apkFile == null || !apkFile.exists()) return;
+        if (activity == null || apkFile == null || !apkFile.exists() || !trustedUpdate(activity, apkFile)) return;
         final Context appCtx = activity.getApplicationContext();
 
         if (!activity.getPackageManager().canRequestPackageInstalls()) {
@@ -276,6 +293,7 @@ public final class ApkAutoUpdater {
         String currentUrl = urlStr;
         HttpURLConnection conn = null;
         for (int hop = 0; hop < 6; hop++) {
+            if (!"https".equalsIgnoreCase(new URL(currentUrl).getProtocol())) return false;
             conn = (HttpURLConnection) new URL(currentUrl).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(15000);
@@ -306,6 +324,7 @@ public final class ApkAutoUpdater {
             byte[] buf = new byte[32768];
             int n;
             while ((n = in.read(buf)) > 0) {
+                if (read + n > 256L * 1024 * 1024) return false;
                 out.write(buf, 0, n);
                 read += n;
                 if (total > 0 && cb != null) {
