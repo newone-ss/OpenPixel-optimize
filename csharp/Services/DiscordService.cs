@@ -18,10 +18,9 @@ namespace OpenPixel.Services
     // and OpenPixel stays permanently connected with silent auto-reconnect.
     public static class DiscordService
     {
-        private static readonly object Gate = new();
+        private static readonly SemaphoreSlim WriteGate = new(1, 1);
         private static readonly Dictionary<string, TaskCompletionSource<JsonElement>> Pending = new();
         private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        private static NamedPipeClientStream _pipe;
         private static Stream _stream;
         private static CancellationTokenSource _cts;
         private static TaskCompletionSource<bool> _ready;
@@ -139,10 +138,8 @@ namespace OpenPixel.Services
 
         private static void ClosePipeOnly()
         {
-            try { SendClose(); } catch { }
-            try { _pipe?.Dispose(); } catch { }
-            _pipe = null;
-            _stream = null;
+            var stream = Interlocked.Exchange(ref _stream, null);
+            if (stream != null) _ = CloseStreamAsync(stream);
             lock (Pending)
             {
                 foreach (var tcs in Pending.Values) tcs.TrySetException(new InvalidOperationException("Disconnected."));
@@ -520,7 +517,6 @@ namespace OpenPixel.Services
                     await testPipe.ConnectAsync(1000).ConfigureAwait(false);
                     if (testPipe.IsConnected)
                     {
-                        _pipe = testPipe;
                         _stream = testPipe;
                         return true;
                     }
@@ -538,7 +534,6 @@ namespace OpenPixel.Services
                     await pipe.ConnectAsync(250).ConfigureAwait(false);
                     if (pipe.IsConnected)
                     {
-                        _pipe = pipe;
                         _stream = pipe;
                         return true;
                     }
@@ -1136,7 +1131,12 @@ namespace OpenPixel.Services
                     ? new { cmd = command, nonce }
                     : new { cmd = command, args, nonce };
             }
-            await SendFrameAsync(1, frame).ConfigureAwait(false);
+            try { await SendFrameAsync(1, frame).ConfigureAwait(false); }
+            catch
+            {
+                lock (Pending) Pending.Remove(nonce);
+                throw;
+            }
 
             Task done = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
             if (done != tcs.Task)
@@ -1156,29 +1156,29 @@ namespace OpenPixel.Services
             BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), opcode);
             BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4, 4), json.Length);
             Buffer.BlockCopy(json, 0, frame, 8, json.Length);
-            lock (Gate)
-            {
-                stream.Write(frame, 0, frame.Length);
-                stream.Flush();
-            }
-            await Task.CompletedTask;
+            await WriteFrameAsync(stream, frame, 5000).ConfigureAwait(false);
         }
 
-        private static void SendClose()
+        // Named pipes are unbuffered. Flush waits for the peer to read every byte
+        // and can hang the UI forever if Discord stops responding.
+        private static async Task WriteFrameAsync(Stream stream, byte[] frame, int timeoutMs)
+        {
+            using var timeout = new CancellationTokenSource(timeoutMs);
+            await WriteGate.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try { await stream.WriteAsync(frame.AsMemory(), timeout.Token).ConfigureAwait(false); }
+            finally { WriteGate.Release(); }
+        }
+
+        private static async Task CloseStreamAsync(Stream stream)
         {
             try
             {
-                if (_stream == null) return;
                 byte[] frame = new byte[8];
-                BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), 2);
-                BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4, 4), 0);
-                lock (Gate)
-                {
-                    _stream.Write(frame, 0, frame.Length);
-                    _stream.Flush();
-                }
+                BinaryPrimitives.WriteInt32LittleEndian(frame, 2);
+                await WriteFrameAsync(stream, frame, 250).ConfigureAwait(false);
             }
-            catch { }
+            catch { /* The peer may already be gone. */ }
+            finally { stream.Dispose(); }
         }
 
         // One plain sentence with the fix, so the user never reads a raw error.

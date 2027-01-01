@@ -606,7 +606,8 @@ namespace OpenPixel.Services
 
             string json = JsonSerializer.Serialize(payload);
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            if (!string.IsNullOrWhiteSpace(key))
+            bool free = p.Equals("Free", StringComparison.OrdinalIgnoreCase);
+            if (!free && !string.IsNullOrWhiteSpace(key))
                 request.Headers.TryAddWithoutValidation(anthropic ? "x-api-key" : "Authorization",
                     anthropic ? key : "Bearer " + key);
             if (anthropic)
@@ -617,6 +618,13 @@ namespace OpenPixel.Services
             string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 throw new InvalidOperationException(ReadError(body, (int)response.StatusCode));
+
+            if (free && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/plain",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(body)) throw new InvalidOperationException("The AI returned no text.");
+                return body.Trim();
+            }
 
             using JsonDocument doc = JsonDocument.Parse(body);
             string text = anthropic ? ExtractAnthropicText(doc.RootElement) : ExtractOpenAiText(doc.RootElement);

@@ -108,6 +108,8 @@ namespace OpenPixel
                     state.Discord.Error.Contains("Client ID", StringComparison.OrdinalIgnoreCase));
                 Check("Discord RPC handshake, auth and voice refresh work over the local IPC protocol",
                     TestDiscordRpcAsync().GetAwaiter().GetResult());
+                Check("Discord disconnect returns when a peer stops reading",
+                    TestDiscordRpcAsync(stallPeer: true).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult());
 
                 Check("AI provider presets resolve an Anthropic endpoint",
                     AiProviderPresets.For("Anthropic").BaseUrl.Contains("anthropic", StringComparison.OrdinalIgnoreCase));
@@ -525,7 +527,7 @@ namespace OpenPixel
                     new AiChatMessage { Role = "user", Content = "hello free ai" }
                 };
                 string reply = await AiChatService.CompleteAsync("Free", "http://127.0.0.1:" + port,
-                    "openai", "", 256, history).ConfigureAwait(false);
+                    "openai", "unused-test-key", 256, history).ConfigureAwait(false);
                 var result = await server.ConfigureAwait(false);
                 return reply == "free fake reply" &&
                        !result.Headers.Contains("Authorization:", StringComparison.OrdinalIgnoreCase) &&
@@ -542,7 +544,7 @@ namespace OpenPixel
             }
         }
 
-        private static async Task<bool> TestDiscordRpcAsync()
+        private static async Task<bool> TestDiscordRpcAsync(bool stallPeer = false)
         {
             string pipeName = "openpixel-discord-test-" + Guid.NewGuid().ToString("N");
             using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
@@ -562,52 +564,81 @@ namespace OpenPixel
                 await accept.ConfigureAwait(false);
                 if (!server.IsConnected) return false;
 
-                var handshake = await ReadPipeFrameAsync(server).ConfigureAwait(false);
+                using var handshakeTimeout = new CancellationTokenSource(5000);
+                var handshake = await ReadPipeFrameAsync(server, handshakeTimeout.Token).ConfigureAwait(false);
                 if (handshake.Opcode != 0 || !handshake.Json.Contains("client_id", StringComparison.Ordinal)) return false;
                 await WritePipeFrameAsync(server, 1, "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\",\"data\":{\"v\":1}}").ConfigureAwait(false);
 
-                for (int i = 0; i < 4; i++)
+                if (stallPeer)
                 {
-                    var request = await ReadPipeFrameAsync(server).ConfigureAwait(false);
-                    using JsonDocument doc = JsonDocument.Parse(request.Json);
-                    JsonElement root = doc.RootElement;
-                    string cmd = root.TryGetProperty("cmd", out JsonElement c) ? c.GetString() ?? "" : "";
-                    string nonce = root.TryGetProperty("nonce", out JsonElement n) ? n.GetString() ?? "" : "";
-                    string data;
-                    switch (cmd)
-                    {
-                        case "AUTHENTICATE":
-                            data = "{\"user\":{\"username\":\"tester\"}}";
-                            break;
-                        case "GET_GUILDS":
-                            data = "[{\"id\":\"1\",\"name\":\"Test Guild\"}]";
-                            break;
-                        case "GET_VOICE_SETTINGS":
-                            data = "{\"mute\":false,\"deaf\":false}";
-                            break;
-                        case "GET_SELECTED_VOICE_CHANNEL":
-                            data = "{\"name\":\"voice-test\",\"guild_id\":\"1\",\"voice_states\":[{\"user\":{\"id\":\"42\",\"username\":\"tester\",\"global_name\":\"Tester\"},\"mute\":false,\"deaf\":false,\"self_mute\":false,\"self_deaf\":false}]}";
-                            break;
-                        default:
-                            data = "null";
-                            break;
-                    }
-                    string reply = "{\"cmd\":\"" + cmd + "\",\"data\":" + data + ",\"nonce\":\"" + nonce + "\"}";
-                    await WritePipeFrameAsync(server, 1, reply).ConfigureAwait(false);
+                    // Leave the authentication frame unread as the user disconnects.
+                    await Task.Delay(200).ConfigureAwait(false);
+                    var started = System.Diagnostics.Stopwatch.StartNew();
+                    DiscordService.Disconnect(state);
+                    return started.ElapsedMilliseconds < 1500 && !state.Discord.Connected;
                 }
 
-                for (int i = 0; i < 50; i++)
+                // The client also requests channel lists and subscribes to events.
+                // Answer requests until the actual connected state is observed.
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                var replies = RespondAsync();
+                try
                 {
-                    lock (state.SyncRoot)
+                    while (!timeout.IsCancellationRequested && !replies.IsCompleted)
                     {
-                        if (state.Discord.Connected && state.Discord.Authenticated &&
-                            state.Discord.InVoice && state.Discord.ChannelName == "voice-test" &&
-                            state.Discord.Members.Count == 1)
-                            return true;
+                        lock (state.SyncRoot)
+                        {
+                            if (state.Discord.Connected && state.Discord.Authenticated &&
+                                state.Discord.InVoice && state.Discord.ChannelName == "voice-test" &&
+                                state.Discord.Members.Count == 1)
+                                return true;
+                        }
+                        await Task.Delay(50).ConfigureAwait(false);
                     }
-                    await Task.Delay(100).ConfigureAwait(false);
+                    return false;
                 }
-                return false;
+                finally
+                {
+                    timeout.Cancel();
+                    try { await replies.ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+                }
+
+                async Task RespondAsync()
+                {
+                    while (!timeout.IsCancellationRequested)
+                    {
+                        var request = await ReadPipeFrameAsync(server, timeout.Token).ConfigureAwait(false);
+                        using JsonDocument doc = JsonDocument.Parse(request.Json);
+                        JsonElement root = doc.RootElement;
+                        string cmd = root.TryGetProperty("cmd", out JsonElement c) ? c.GetString() ?? "" : "";
+                        string nonce = root.TryGetProperty("nonce", out JsonElement n) ? n.GetString() ?? "" : "";
+                        string data;
+                        switch (cmd)
+                        {
+                            case "AUTHENTICATE":
+                                data = "{\"user\":{\"username\":\"tester\"}}";
+                                break;
+                            case "GET_GUILDS":
+                                data = "[{\"id\":\"1\",\"name\":\"Test Guild\"}]";
+                                break;
+                            case "GET_CHANNELS":
+                                data = "[]";
+                                break;
+                            case "GET_VOICE_SETTINGS":
+                                data = "{\"mute\":false,\"deaf\":false}";
+                                break;
+                            case "GET_SELECTED_VOICE_CHANNEL":
+                                data = "{\"name\":\"voice-test\",\"guild_id\":\"1\",\"voice_states\":[{\"user\":{\"id\":\"42\",\"username\":\"tester\",\"global_name\":\"Tester\"},\"mute\":false,\"deaf\":false,\"self_mute\":false,\"self_deaf\":false}]}";
+                                break;
+                            default:
+                                data = "null";
+                                break;
+                        }
+                        string reply = "{\"cmd\":\"" + cmd + "\",\"data\":" + data + ",\"nonce\":\"" + nonce + "\"}";
+                        await WritePipeFrameAsync(server, 1, reply, timeout.Token).ConfigureAwait(false);
+                    }
+                }
             }
             catch
             {
@@ -621,26 +652,25 @@ namespace OpenPixel
             }
         }
 
-        private static async Task<(int Opcode, string Json)> ReadPipeFrameAsync(Stream stream)
+        private static async Task<(int Opcode, string Json)> ReadPipeFrameAsync(Stream stream, CancellationToken token = default)
         {
             byte[] header = new byte[8];
-            await stream.ReadExactlyAsync(header).ConfigureAwait(false);
+            await stream.ReadExactlyAsync(header, token).ConfigureAwait(false);
             int opcode = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(0, 4));
             int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
             byte[] payload = new byte[length];
-            if (length > 0) await stream.ReadExactlyAsync(payload).ConfigureAwait(false);
+            if (length > 0) await stream.ReadExactlyAsync(payload, token).ConfigureAwait(false);
             return (opcode, Encoding.UTF8.GetString(payload));
         }
 
-        private static async Task WritePipeFrameAsync(Stream stream, int opcode, string json)
+        private static async Task WritePipeFrameAsync(Stream stream, int opcode, string json, CancellationToken token = default)
         {
             byte[] payload = Encoding.UTF8.GetBytes(json);
             byte[] header = new byte[8];
             BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(0, 4), opcode);
             BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4, 4), payload.Length);
-            await stream.WriteAsync(header).ConfigureAwait(false);
-            await stream.WriteAsync(payload).ConfigureAwait(false);
-            await stream.FlushAsync().ConfigureAwait(false);
+            await stream.WriteAsync(header, token).ConfigureAwait(false);
+            await stream.WriteAsync(payload, token).ConfigureAwait(false);
         }
 
         private static void CreateSampleImage(string path, Color a, Color b)
