@@ -27,7 +27,7 @@
 
 > **OpenPixel is not affiliated with, endorsed by, or associated with NotchPixel or Apple Inc. in any way.** It is an independent, free, direct alternative built from scratch.
 
-> **Automatic Updates Built-In:** Install the Windows app or Android APK **once**. Both apps check GitHub Releases and update themselves in place from then on—no need to manually download future builds.
+> **Updates and pairing** — Windows update installation is opt-in and requires a trusted publisher build. Android updates require the installed app’s signing identity. See [Security and upgrade notes](SECURITY.md) before pairing phones or upgrading.
 
 ## Contents
 
@@ -191,7 +191,7 @@
 
 - **Rust Native Accelerator**: Offloads backdrop hashing, perceptual luminance sampling, and frosted glass blur into a zero-dependency native Rust engine (`openpixel_native`) paired with `.NET 10` for crisp high-refresh animations and low resource usage.
 - **Single-File Portable Windows Executable**: Everything (including the `.NET 10` runtime, SkiaSharp, and the Rust native engine) is bundled cleanly inside one self-contained `openpixel.exe` — zero separate `.NET` download or loose DLL clutter required.
-- **100% Local-First & Private**: Zero accounts, zero cloud servers, zero telemetry. All settings, clipboard history, paired device tokens, and TLS certificates stay on your PC and phone.
+- **Local storage** — Windows protects pairing credentials and saved clipboard content with current-user DPAPI. Network features include phone sharing, weather, release checks, and optional provider queries. See [privacy controls](SECURITY.md).
 - **Native Windows App + Custom Uninstaller**: Registers directly in your **Windows Start Menu** and **Settings → Apps → Installed apps**, with a built-in custom uninstaller (`openpixel.exe --uninstall`).
 - **Automatic OTA Updates**: Checks GitHub Releases automatically on both Windows and Android.
 
@@ -208,7 +208,7 @@
 - **Dynamic Notch & Media Controls**: Real Windows SMTC integration, transparent media app badges, Spotify/YouTube `↻ Loop`, Vinyl Player, Album Cover, and synced LRCLIB lyrics.
 - **Peripheral & Laptop Batteries**: Smart desktop detection (never shows a fake laptop battery on desktops) plus wireless peripheral battery scanning via Windows PnP & XInput.
 - **Expanded Terminal & Full-Year GitHub Graph**: Tabbed PowerShell/CMD terminal and 53-week GitHub contribution graph with `‹ YYYY ›` year switcher and pinned repositories.
-- **Local AI Assistant & Token Monitor**: Auto-detects local AI tools (`Claude`, `ChatGPT/Codex`, `Gemini`, `Freebuff`, `Ollama`) and tracks token usage/costs across models in the background.
+- **Local AI Assistant & Token Monitor** — View token usage and estimated costs from selected local logs. Background transcript monitoring and prompt previews are opt-in.
 - **GTA-Style Radial File Converter (`Alt + Q`)**: Theme-matched radial conversion wheel for images, videos, audio, data/text, PDFs, and `.zip` archives.
 - **Wallpapers & Live Video**: Interactive desktop wallpaper carousel (`Ctrl + Alt + W`), per-monitor live video wallpapers, fit modes, and automatic rotation.
 - **Clipboard, File Shelf & Tools**: Categorized clipboard history (`All`, `Text`, `Images`, `Snippets`), two-way drag-and-drop File Shelf, color picker, screenshot/snip tools, and screen recording.
@@ -242,18 +242,18 @@
 ### Windows (`openpixel.exe`)
 
 1. Download **`openpixel.exe`** from [Releases](https://github.com/JustNightt/OpenPixel/releases/latest) and run it. The single self-contained executable bundles the **.NET 10** runtime, SkiaSharp, WebView2 loader, and Rust `openpixel_native` engine—no separate runtime or loose DLLs needed.
-2. OpenPixel installs per-user, creates your **Start Menu** shortcuts and **Windows Installed Apps** entry, then opens. Future releases update automatically in the background.
+2. OpenPixel installs per-user, creates your **Start Menu** shortcuts and **Windows Installed Apps** entry, then opens. Signed publisher builds can install updates when you enable automatic updates in Settings.
 
 ### Android (`main.apk`)
 
 1. Download and install **`main.apk`** from [Releases](https://github.com/JustNightt/OpenPixel/releases/latest) (Android 9.0+ / API 28+).
-2. Open **Phone → Link → Link PC** in Windows OpenPixel and scan the QR code on the same Private Wi-Fi network.
+2. Open **Phone → Link → Link PC** in Windows OpenPixel and scan the QR code on the same Private Wi-Fi network. Approve the expected phone on the PC.
 
 ### iPhone & iPad (iOS — No App Store Required)
 
 1. Make sure **`openpixel.exe`** is running on your Windows PC and connect your iPhone/iPad to the **same Private Wi-Fi network**.
 2. In Windows OpenPixel, click the **Phone** tab → click **`Link`** → select the **`iOS App`** tab at the top of the QR card.
-3. Point your iPhone **Camera** at the QR code and tap the link to open OpenPixel Deck in Safari *(it pairs automatically)*.
+3. Point your iPhone **Camera** at the QR code and tap the link to open OpenPixel Deck in Safari. The phone must trust the [PC certificate](SECURITY.md). Approve the pairing on the PC.
 4. In **Safari**, tap the **three dots (`···`) / Share** button → tap **Add to Home Screen** → tap **Add**. Launch **OpenPixel** from your Home Screen anytime like a native app.
 5. *(Optional — Auto-Forward SMS & Email Verification Codes)*: Inside the iPhone app, open **PC → Verification Codes (SMS & All Emails)** and tap **Copy Shortcuts URL**. Open Apple **Shortcuts** → **Automation → `+` → Message** *(or Email)* → set to **Run Immediately** → add **Get Contents of URL** and paste your link with **Shortcut Input** attached after `text=`.
 
