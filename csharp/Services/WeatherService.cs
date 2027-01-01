@@ -76,6 +76,7 @@ namespace OpenPixel.Services
                 catch { }
             }
 
+            if (!hasCoords && (!autoLocate || !state.Settings.AllowWeatherLocationLookup)) return;
             if (!hasCoords)
             {
                 // Auto-detect via IP geolocation (fast fallback that works without elevated Windows location prompt)
@@ -86,30 +87,6 @@ namespace OpenPixel.Services
                     JsonElement root = doc.RootElement;
                     if (root.TryGetProperty("latitude", out JsonElement latEl) &&
                         root.TryGetProperty("longitude", out JsonElement lonEl) &&
-                        latEl.ValueKind == JsonValueKind.Number && lonEl.ValueKind == JsonValueKind.Number)
-                    {
-                        lat = latEl.GetDouble();
-                        lon = lonEl.GetDouble();
-                        if (root.TryGetProperty("city", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String)
-                        {
-                            string c = cEl.GetString();
-                            if (!string.IsNullOrWhiteSpace(c)) resolvedCity = c;
-                        }
-                        hasCoords = true;
-                    }
-                }
-                catch { }
-            }
-
-            if (!hasCoords)
-            {
-                try
-                {
-                    string ipJson = await Http.GetStringAsync("http://ip-api.com/json/?fields=status,city,lat,lon").ConfigureAwait(false);
-                    using JsonDocument doc = JsonDocument.Parse(ipJson);
-                    JsonElement root = doc.RootElement;
-                    if (root.TryGetProperty("lat", out JsonElement latEl) &&
-                        root.TryGetProperty("lon", out JsonElement lonEl) &&
                         latEl.ValueKind == JsonValueKind.Number && lonEl.ValueKind == JsonValueKind.Number)
                     {
                         lat = latEl.GetDouble();

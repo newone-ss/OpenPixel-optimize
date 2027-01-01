@@ -182,24 +182,29 @@ namespace OpenPixel.Services
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 
-            // 1. Claude (projects & sessions)
-            await ScanFolderAsync(Path.Combine(userProfile, ".claude"),
+            var sources = state.Settings.UsageSources ?? new List<string>();
+            if (sources.Contains("Claude"))
+                await ScanFolderAsync(Path.Combine(userProfile, ".claude"),
                 cutoff, now, isCodex: false, snapshot, models).ConfigureAwait(false);
-            // 2. Codex / ChatGPT
-            await ScanFolderAsync(Path.Combine(userProfile, ".codex", "sessions"),
+            if (sources.Contains("Codex"))
+                await ScanFolderAsync(Path.Combine(userProfile, ".codex", "sessions"),
                 cutoff, now, isCodex: true, snapshot, models).ConfigureAwait(false);
             // 3. Antigravity / Gemini (transcript.jsonl with top-level input_tokens/output_tokens/cache_read_tokens)
-            await ScanAntigravityAndGeminiAsync(Path.Combine(userProfile, ".gemini"), cutoff, now, snapshot, models).ConfigureAwait(false);
+            if (sources.Contains("Gemini"))
+                await ScanAntigravityAndGeminiAsync(Path.Combine(userProfile, ".gemini"), cutoff, now, snapshot, models).ConfigureAwait(false);
             // 4. Freebuff (local logs & Codebuff/Freebuff credits API if authenticated)
             int modelsBeforeFreebuff = models.Count;
             long inputBeforeFreebuff = snapshot.WeekInput;
-            await ScanGenericUsageFolderAsync(Path.Combine(userProfile, ".freebuff"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
-            await ScanGenericUsageFolderAsync(Path.Combine(userProfile, ".config", "freebuff-desktop"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
-            await ScanGenericUsageFolderAsync(Path.Combine(userProfile, ".config", "manicode"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
-            await ScanGenericUsageFolderAsync(Path.Combine(appData, "Freebuff"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
-            await ScanGenericUsageFolderAsync(Path.Combine(localAppData, "Freebuff"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
-            await ScanGenericUsageFolderAsync(Path.Combine(appData, "manicode"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
-            await TryFreebuffBalanceAsync(userProfile, appData, localAppData, snapshot).ConfigureAwait(false);
+            if (sources.Contains("Freebuff"))
+            {
+                await ScanGenericUsageFolderAsync(Path.Combine(userProfile, ".freebuff"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
+                await ScanGenericUsageFolderAsync(Path.Combine(userProfile, ".config", "freebuff-desktop"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
+                await ScanGenericUsageFolderAsync(Path.Combine(userProfile, ".config", "manicode"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
+                await ScanGenericUsageFolderAsync(Path.Combine(appData, "Freebuff"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
+                await ScanGenericUsageFolderAsync(Path.Combine(localAppData, "Freebuff"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
+                await ScanGenericUsageFolderAsync(Path.Combine(appData, "manicode"), "Freebuff", cutoff, now, snapshot, models).ConfigureAwait(false);
+                if (state.Settings.AllowUsageBalanceQueries) await TryFreebuffBalanceAsync(snapshot).ConfigureAwait(false);
+            }
 
             bool hasFreebuffData = !string.IsNullOrWhiteSpace(snapshot.FreebuffBalance)
                 || models.Count > modelsBeforeFreebuff
@@ -223,7 +228,7 @@ namespace OpenPixel.Services
                 if (snapshot.Models.Count >= 25) break;
             }
 
-            await TryOpenRouterBalanceAsync(state, snapshot).ConfigureAwait(false);
+            if (state.Settings.AllowUsageBalanceQueries) await TryOpenRouterBalanceAsync(state, snapshot).ConfigureAwait(false);
         }
 
         private static async Task ScanAntigravityAndGeminiAsync(
@@ -354,7 +359,11 @@ namespace OpenPixel.Services
             }
         }
 
-        private static async Task ScanFolderAsync(
+        // Cache only counts, never transcript text. Re-evaluate rolling totals on every refresh.
+        private readonly record struct UsageRow(string Model, long Input, long Output, long Created, long Read, DateTimeOffset Time);
+        private static readonly Dictionary<string, (long Size, DateTime Write, List<UsageRow> Rows)> _sessionUsage = new();
+        private static int _cachedRows;
+        internal static async Task ScanFolderAsync(
             string folder, DateTimeOffset cutoff, DateTimeOffset now, bool isCodex,
             AiUsageSnapshot snapshot, Dictionary<string, (long In, long Out, double Cost)> models)
         {
@@ -380,6 +389,16 @@ namespace OpenPixel.Services
                 string currentModel = isCodex ? "Codex" : "Claude Code";
                 try
                 {
+                    var info = new FileInfo(file);
+                    long size = info.Length;
+                    DateTime write = info.LastWriteTimeUtc;
+                    if (_sessionUsage.TryGetValue(file, out var previous) && previous.Size == size && previous.Write == write)
+                    {
+                        foreach (var row in previous.Rows)
+                            AddUsage(snapshot, models, row.Model, row.Input, row.Output, row.Created, row.Read, row.Time, now);
+                        continue;
+                    }
+                    var rows = new List<UsageRow>();
                     using var reader = new StreamReader(file);
                     string line;
                     while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
@@ -397,6 +416,7 @@ namespace OpenPixel.Services
                             TryTrackCodexModel(root, ref currentModel);
                             if (!TryParseCodexUsage(root, currentModel, out string model, out long input, out long output, out DateTimeOffset ts))
                                 continue;
+                            if (rows.Count <= 8192) rows.Add(new(model, input, output, 0, 0, ts));
                             AddUsage(snapshot, models, model, input, output, 0, 0, ts, now);
                         }
                         else
@@ -404,8 +424,15 @@ namespace OpenPixel.Services
                             if (!TryParseClaudeUsage(root, out string model, out long input, out long output,
                                     out long cacheCreate, out long cacheRead, out DateTimeOffset ts))
                                 continue;
+                            if (rows.Count <= 8192) rows.Add(new(model, input, output, cacheCreate, cacheRead, ts));
                             AddUsage(snapshot, models, model, input, output, cacheCreate, cacheRead, ts, now);
                         }
+                    }
+                    if (_sessionUsage.Remove(file, out var old)) _cachedRows -= old.Rows.Count;
+                    if (_sessionUsage.Count < 2048 && _cachedRows + rows.Count <= 8192)
+                    {
+                        _sessionUsage[file] = (size, write, rows);
+                        _cachedRows += rows.Count;
                     }
                 }
                 catch { }
@@ -589,62 +616,11 @@ namespace OpenPixel.Services
             catch { }
         }
 
-        private static string ReadFreebuffAuthToken(string userProfile, string appData, string localAppData)
-        {
-            string envKey = Environment.GetEnvironmentVariable("FREEBUFF_API_KEY");
-            if (!string.IsNullOrWhiteSpace(envKey)) return envKey.Trim();
-            envKey = Environment.GetEnvironmentVariable("CODEBUFF_API_KEY");
-            if (!string.IsNullOrWhiteSpace(envKey)) return envKey.Trim();
-
-            string[] candidateFiles =
-            {
-                Path.Combine(userProfile, ".config", "manicode", "credentials.json"),
-                Path.Combine(userProfile, ".config", "freebuff", "credentials.json"),
-                Path.Combine(userProfile, ".config", "freebuff-desktop", "credentials.json"),
-                Path.Combine(userProfile, ".freebuff", "credentials.json"),
-                Path.Combine(appData, "manicode", "credentials.json"),
-                Path.Combine(localAppData, "manicode", "credentials.json"),
-                Path.Combine(appData, "Freebuff", "credentials.json"),
-                Path.Combine(localAppData, "Freebuff", "credentials.json")
-            };
-
-            foreach (string path in candidateFiles)
-            {
-                try
-                {
-                    if (!File.Exists(path)) continue;
-                    using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
-                    JsonElement root = doc.RootElement;
-                    if (root.ValueKind != JsonValueKind.Object) continue;
-
-                    if (root.TryGetProperty("default", out JsonElement def) && def.ValueKind == JsonValueKind.Object)
-                    {
-                        if (def.TryGetProperty("authToken", out JsonElement dt) && dt.ValueKind == JsonValueKind.String)
-                        {
-                            string tok = dt.GetString();
-                            if (!string.IsNullOrWhiteSpace(tok)) return tok.Trim();
-                        }
-                    }
-                    foreach (string prop in new[] { "authToken", "token", "apiKey" })
-                    {
-                        if (root.TryGetProperty(prop, out JsonElement el) && el.ValueKind == JsonValueKind.String)
-                        {
-                            string tok = el.GetString();
-                            if (!string.IsNullOrWhiteSpace(tok)) return tok.Trim();
-                        }
-                    }
-                }
-                catch { }
-            }
-            return "";
-        }
-
-        private static async Task TryFreebuffBalanceAsync(
-            string userProfile, string appData, string localAppData, AiUsageSnapshot snapshot)
+        private static async Task TryFreebuffBalanceAsync(AiUsageSnapshot snapshot)
         {
             try
             {
-                string token = ReadFreebuffAuthToken(userProfile, appData, localAppData);
+                string token = CredentialStore.Read(FeatureCredentialTargets.AiApiKey("Freebuff"));
                 if (string.IsNullOrWhiteSpace(token)) return;
 
                 using var req = new HttpRequestMessage(HttpMethod.Post, "https://www.codebuff.com/api/v1/usage");

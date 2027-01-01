@@ -265,6 +265,12 @@ namespace OpenPixel.Services
 
         public static void Shutdown(GlobalAppState state)
         {
+            lock (_sessionWatchers)
+            {
+                foreach (var watcher in _sessionWatchers.Values) watcher.Dispose();
+                _sessionWatchers.Clear();
+                _changedSessions.Clear();
+            }
             try { StopScreenRecording(state); } catch { }
             try { NativeOsd.Shutdown(); } catch { }
             try { UI.TrayIcons.Shutdown(); } catch { }
@@ -2833,19 +2839,46 @@ namespace OpenPixel.Services
             catch { }
         }
 
-        // Walking every transcript folder of every coding tool costs seconds of disk
-        // work, and it ran whenever the island was open. Twice a minute is enough
-        // for a badge, and a frozen run does not read the disk at all.
-        private static long _lastTranscriptPollMs;
+        // Coalesce file events by root and reconcile occasionally in case a watcher misses a change.
+        private static readonly Dictionary<string, FileSystemWatcher> _sessionWatchers = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _changedSessions = new();
+        private static long _settleAt = long.MaxValue;
+        internal static bool TranscriptDue => !_changedSessions.IsEmpty || Environment.TickCount64 >= Interlocked.Read(ref _settleAt);
+        private static long _nextReconcile;
+
+        private static void WatchSessions(string root, string pattern)
+        {
+            if (_sessionWatchers.TryGetValue(root, out var existing))
+            {
+                if (existing.EnableRaisingEvents) return;
+                existing.Dispose();
+            }
+            var watcher = new FileSystemWatcher(root, pattern)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size
+            };
+            watcher.Created += Changed;
+            watcher.Changed += Changed;
+            watcher.Deleted += Changed;
+            watcher.Renamed += Changed;
+            watcher.Error += (_, _) => _changedSessions[root] = 1;
+            _sessionWatchers[root] = watcher;
+            watcher.EnableRaisingEvents = true;
+            void Changed(object sender, FileSystemEventArgs args) => _changedSessions[root] = 1;
+        }
+
         private const int TranscriptScanBudget = 1500;
 
         private static void PollAgentTranscripts(GlobalAppState state, string userProf, long nowMs)
         {
             if (IslandMainForm.FreezeMode) return;
             long nowTick = Environment.TickCount64;
-            if (nowTick - _lastTranscriptPollMs < 30000) return;
-            _lastTranscriptPollMs = nowTick;
-            int scanned = 0;
+            bool reconcile = nowTick >= _nextReconcile;
+            if (reconcile) _nextReconcile = nowTick + 300_000;
+            bool settle = nowTick >= Interlocked.Read(ref _settleAt);
+            if (settle) Interlocked.Exchange(ref _settleAt, long.MaxValue);
+            if (!reconcile && !settle && _changedSessions.IsEmpty && _sessionWatchers.Count == 4) return;
             // Real turn-completion tracking for Antigravity, Claude Code, Codex, and Gemini CLI via live JSONL logs.
             // Strictly inspects the actual final JSONL step so it NEVER fires while the AI is still thinking/calling tools,
             // NEVER fires when simply opening a chat, and fires ONCE per finished reply (never repeats).
@@ -2861,8 +2894,17 @@ namespace OpenPixel.Services
             {
                 try
                 {
-                    if (!Directory.Exists(root)) continue;
-
+                    string provider = label switch { "Claude Code" => "Claude", "Codex" => "Codex", _ => "Gemini" };
+                    bool changed = _changedSessions.TryRemove(root, out _);
+                    if (state.Settings.UsageSources?.Contains(provider) != true || !Directory.Exists(root)) continue;
+                    bool watched = _sessionWatchers.TryGetValue(root, out var listener) && listener.EnableRaisingEvents;
+                    if (!watched)
+                    {
+                        try { WatchSessions(root, pattern); } catch (Exception) { /* Fall back to polling. */ }
+                    }
+                    if (watched && !reconcile && !changed && !settle) continue;
+                    if (changed) Interlocked.Exchange(ref _settleAt, nowTick + 4000);
+                    int scanned = 0;
                     string newestPath = "";
                     DateTime newestUtc = DateTime.MinValue;
                     long newestLen = 0;
@@ -2932,7 +2974,7 @@ namespace OpenPixel.Services
 
                             if (pStop)
                             {
-                                string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
+                                string promptSub = state.Settings.ShowPromptPreviews ? ExtractLatestUserPromptPreview(newestPath, label) : "";
                                 if (string.IsNullOrEmpty(promptSub)) promptSub = "Stopped unexpectedly";
                                 UpsertAgentSessionInternal(state, label, promptSub, "Stopped", 0, false, false,
                                     source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
@@ -2940,7 +2982,7 @@ namespace OpenPixel.Services
                             }
                             else if (pWait)
                             {
-                                string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
+                                string promptSub = state.Settings.ShowPromptPreviews ? ExtractLatestUserPromptPreview(newestPath, label) : "";
                                 if (string.IsNullOrEmpty(promptSub)) promptSub = "Awaiting your input";
                                 UpsertAgentSessionInternal(state, label, promptSub, "Needs input", 90, true, true,
                                     source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
@@ -2948,7 +2990,7 @@ namespace OpenPixel.Services
                             }
                             else
                             {
-                                string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
+                                string promptSub = state.Settings.ShowPromptPreviews ? ExtractLatestUserPromptPreview(newestPath, label) : "";
                                 if (string.IsNullOrEmpty(promptSub)) promptSub = "Ready for your reply";
                                 UpsertAgentSessionInternal(state, label, promptSub, "Done", 100, true, false,
                                     source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
@@ -3028,7 +3070,7 @@ namespace OpenPixel.Services
             {
                 long nowMs = ConfigManager.GetTickMs();
                 string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                PollAgentTranscripts(state, userProf, nowMs);
+                if (state.Settings.MonitorCodingSessions) lock (_sessionWatchers) PollAgentTranscripts(state, userProf, nowMs);
                 string[] statusPaths =
                 {
                     Path.Combine(userProf, ".freebuff", "status.json"),
@@ -3042,7 +3084,10 @@ namespace OpenPixel.Services
                 bool freeBuffFileActive = false;
                 foreach (string sp in statusPaths)
                 {
-                    if (!File.Exists(sp)) continue;
+                    if (!state.Settings.MonitorCodingSessions) break;
+                    string source = sp.Contains(".claude") ? "Claude" : sp.Contains(".codex") ? "Codex" :
+                        sp.Contains(".gemini") ? "Gemini" : "Freebuff";
+                    if (state.Settings.UsageSources?.Contains(source) != true || !File.Exists(sp)) continue;
                     activeFilePaths.Add(sp);
                     if (ParseFreeBuffStatusFile(state, sp)) freeBuffFileActive = true;
                 }
@@ -3090,6 +3135,9 @@ namespace OpenPixel.Services
                 var activeProcessIds = new HashSet<int>();
                 var activeLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+                uint fgPid = 0;
+                IntPtr fgHwnd = Win32Layered.GetForegroundWindow();
+                if (fgHwnd != IntPtr.Zero) Win32Layered.GetWindowThreadProcessId(fgHwnd, out fgPid);
                 foreach (var (procName, label) in agentProcs)
                 {
                     Process[] procs = null;
@@ -3100,13 +3148,6 @@ namespace OpenPixel.Services
                     string chosenStep = "Session open (idle)";
                     bool processWorking = false;
                     long busyForLabelMs = 0;
-                    uint fgPid = 0;
-                    try
-                    {
-                        IntPtr fgHwnd = Win32Layered.GetForegroundWindow();
-                        if (fgHwnd != IntPtr.Zero) Win32Layered.GetWindowThreadProcessId(fgHwnd, out fgPid);
-                    }
-                    catch { }
                     bool labelIsForeground = false;
                     foreach (var p in procs)
                     {
@@ -3961,11 +4002,12 @@ namespace OpenPixel.Services
                 SyncSystemTogglesIfChanged(state);
             }
 
-            // Refresh brightness in the background if target MonitorIndex changed or periodically every 5s
+            // Keep the slider fresh while visible. Native notifications still deliver brightness changes.
             // (dropped if a slider write is in flight so UI never stalls and slider never snaps back).
             int curMonIdx;
             lock (state.SyncRoot) curMonIdx = state.Settings.MonitorIndex;
-            if ((curMonIdx != _lastBrightnessMonitorIndex || (nowMs - _lastBrightnessRefreshMs) >= 5000) &&
+            bool controls = state.IslandOpen && state.ActivePanel == PanelId.Controls;
+            if ((curMonIdx != _lastBrightnessMonitorIndex || nowMs - _lastBrightnessRefreshMs >= (controls ? 5000 : 30000)) &&
                 !IsRecentSelfBrightnessWrite())
             {
                 _lastBrightnessMonitorIndex = curMonIdx;
@@ -4027,10 +4069,13 @@ namespace OpenPixel.Services
                 _prevUserTime = user;
             }
 
-            // 2b. Real GPU Engine Utilization (PDH) — throttled to 2 Hz, NEVER fabricated from CPU%
+            // Keep a background baseline for rate counters. Sample at full cadence
+            // for on-screen widgets and the game strip.
+            var counters = state.VisibleCounters();
+            WantNetwork = counters.Network && !IslandMainForm.FreezeMode;
             float gpuPct = state.Telemetry.GpuPercent;
             bool gpuAvail = state.Telemetry.GpuPercentAvailable;
-            if (nowMs - _lastGpuPollMs >= 1000)
+            if (nowMs - _lastGpuPollMs >= (counters.Gpu ? 1000 : 30000))
             {
                 _lastGpuPollMs = nowMs;
                 if (TryReadRealGpuUtilization(out float realGpu))
@@ -4085,7 +4130,8 @@ namespace OpenPixel.Services
             // 4. Real Network Throughput (IPv4 + IPv6 across active physical/Wi-Fi adapters, paused only while gaming)
             float downKbps = state.Telemetry.NetDownKbps;
             float upKbps = state.Telemetry.NetUpKbps;
-            if (!state.IsFullscreenGameActive && nowMs - _prevNetTickMs >= 1000)
+            if (!state.IsFullscreenGameActive && !IslandMainForm.FreezeMode &&
+                nowMs - _prevNetTickMs >= (WantNetwork ? 1000 : 30000))
             {
                 try
                 {
@@ -5302,6 +5348,14 @@ namespace OpenPixel.Services
 
             try
             {
+                var formats = Clipboard.GetDataObject();
+                if (formats == null || formats.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing")) return;
+                const string historyFlag = "CanIncludeInClipboardHistory";
+                if (formats.GetDataPresent(historyFlag))
+                {
+                    if (formats.GetData(historyFlag) is not MemoryStream history || history.Length != sizeof(int) ||
+                        BitConverter.ToInt32(history.ToArray(), 0) == 0) return;
+                }
                 if (Clipboard.ContainsFileDropList())
                 {
                     var files = Clipboard.GetFileDropList();
@@ -5339,14 +5393,15 @@ namespace OpenPixel.Services
                         string dir = ConfigManager.GetClipboardImagesDirectory();
                         string imgPath = Path.Combine(dir, $"clip_{nowMs}.png");
                         using var bmp = new Bitmap(img);
-                        bmp.Save(imgPath, ImageFormat.Png);
-
-                        string sig = $"IMG:{bmp.Width}x{bmp.Height}:{new FileInfo(imgPath).Length}";
+                        using var imageStream = new MemoryStream();
+                        bmp.Save(imageStream, ImageFormat.Png);
+                        byte[] png = imageStream.ToArray();
+                        string sig = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(png));
                         if (sig == _lastClipboardSignature)
                         {
-                            try { File.Delete(imgPath); } catch { }
                             return;
                         }
+                        File.WriteAllBytes(imgPath, PrivateFiles.Protect(png, "image"));
                         _lastClipboardSignature = sig;
 
                         var entry = new ClipboardEntry
@@ -5423,6 +5478,7 @@ namespace OpenPixel.Services
                     if (nonPinned > 50)
                     {
                         state.ClipboardHistory.RemoveAt(i);
+                        PrivateFiles.RemoveUnusedImage(state, item);
                         i--;
                     }
                 }
@@ -5439,7 +5495,7 @@ namespace OpenPixel.Services
                     var engine = OcrEngine.TryCreateFromUserProfileLanguages();
                     if (engine == null) return;
 
-                    using var fs = File.OpenRead(imgPath);
+                    using var fs = new MemoryStream(PrivateFiles.ReadImage(imgPath), writable: false);
                     using var ras = fs.AsRandomAccessStream();
                     var decoder = await BitmapDecoder.CreateAsync(ras);
                     using var swBmp = await decoder.GetSoftwareBitmapAsync();
