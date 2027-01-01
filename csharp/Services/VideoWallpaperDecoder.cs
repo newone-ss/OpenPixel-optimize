@@ -148,7 +148,7 @@ namespace OpenPixel.Services
                 _height = 0;
                 _hasVideo = false;
             }
-            MemoryTrimmer.RequestTrim(collect: true, minIntervalMs: 3000);
+            MemoryTrimmer.RequestTrim();
         }
 
         // Paints the latest decoded frame into the destination rectangle.

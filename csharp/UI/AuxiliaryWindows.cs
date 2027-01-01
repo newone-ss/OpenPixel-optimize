@@ -443,8 +443,12 @@ namespace OpenPixel.UI
         public static void RefreshAllDesktopWidgets(GlobalAppState state)
         {
             TelemetryHistory.Sample(state.Telemetry);
-            StockQuotes.Refresh(state.Settings.StockSymbols, state);
-            WeatherService.EnsureFresh(state);
+            if (_widgets.Any(w => w.WidgetType == WidgetType.StockPrices))
+                StockQuotes.Refresh(state.Settings.StockSymbols, state);
+            if (state.Settings.SyncWallpaperToLockScreen && state.Settings.LockScreenWidgetWeather ||
+                _widgets.Any(w => w.WidgetType is WidgetType.MinimalWeather or WidgetType.PlainWeather ||
+                    w.WidgetType == WidgetType.DayClock && state.Settings.DayClockShowWeather))
+                WeatherService.EnsureFresh(state);
             SyncWallpaperChangeIfNeeded(state);
 
             for (int i = _widgets.Count - 1; i >= 0; --i)
@@ -804,6 +808,7 @@ namespace OpenPixel.UI
         private bool _closing;
         private bool _paused;
         private bool _lastSentPaused;
+        private byte[] _lastJpeg;
 
         private Screen ResolveTargetScreen()
         {
@@ -965,15 +970,19 @@ namespace OpenPixel.UI
                     "    const prev=a;a=b;b=prev;" +
                     "    setTimeout(()=>{b.style.zIndex='1';b.style.opacity='0';b.pause();b.currentTime=0;a.style.zIndex='2';swapping=false;},110);" +
                     "  }" +
-                    "  requestAnimationFrame(tick);" +
+                    "  if(!paused)raf=requestAnimationFrame(tick);" +
                     "}" +
-                    "requestAnimationFrame(tick);" +
-                    "window.__opSetPaused=function(p){paused=!!p;if(paused){a.pause();b.pause();}else{a.play().catch(()=>{});}};" +
+                    "let raf=requestAnimationFrame(tick),snapTimer=setInterval(snap,1200);" +
+                    "window.__opSetPaused=function(p){if(paused===!!p)return;paused=!!p;" +
+                    "if(paused){cancelAnimationFrame(raf);clearInterval(snapTimer);a.pause();b.pause();}" +
+                    "else{a.play().catch(()=>{});raf=requestAnimationFrame(tick);snapTimer=setInterval(snap,1200);}};" +
                     "const cv=document.createElement('canvas');cv.width=480;cv.height=270;const cx=cv.getContext('2d');" +
                     "function snap(){try{if(!paused&&a.readyState>=2){cx.filter=getComputedStyle(a).filter||'none';cx.drawImage(a,0,0,480,270);const d=cv.toDataURL('image/jpeg',0.68);if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(d);}}catch(e){}}" +
-                    "setTimeout(snap,450);setInterval(snap,1200);" +
+                    "setTimeout(snap,450);" +
                     "</script></body></html>";
 
+                _lastSentPaused = false;
+                _lastJpeg = null;
                 _webView.CoreWebView2.NavigateToString(html);
                 ConfigManager.LogDiagnostic($"live-wallpaper WebView2 playing: {file}");
             }
@@ -989,12 +998,15 @@ namespace OpenPixel.UI
             {
                 string msg = e.TryGetWebMessageAsString();
                 if (string.IsNullOrEmpty(msg) || !msg.StartsWith("data:image/jpeg;base64,", StringComparison.Ordinal)) return;
+                if (msg.Length > 1024 * 1024) return;
                 byte[] jpg = Convert.FromBase64String(msg.Substring("data:image/jpeg;base64,".Length));
+                if (_lastJpeg != null && jpg.AsSpan().SequenceEqual(_lastJpeg)) return;
                 string dir = ConfigManager.GetAppDataDirectory();
                 string tmp = Path.Combine(dir, "live_wallpaper_frame.tmp");
                 string dst = Path.Combine(dir, "live_wallpaper_frame.jpg");
                 File.WriteAllBytes(tmp, jpg);
                 File.Move(tmp, dst, overwrite: true);
+                _lastJpeg = jpg;
             }
             catch { }
         }
@@ -1072,7 +1084,9 @@ namespace OpenPixel.UI
             {
                 try
                 {
-                    if (Process.GetProcessesByName(name).Length > 0) { _externalRunning = true; break; }
+                    var processes = Process.GetProcessesByName(name);
+                    foreach (var process in processes) process.Dispose();
+                    if (processes.Length > 0) { _externalRunning = true; break; }
                 }
                 catch { }
             }

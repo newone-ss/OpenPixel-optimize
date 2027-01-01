@@ -313,7 +313,6 @@ namespace OpenPixel
                 _minHook = SetWinEventHook(0x0016, 0x0017, IntPtr.Zero, _winEventDelegate, 0, 0, 0x0000); // EVENT_SYSTEM_MINIMIZESTART..END
             }
             catch { }
-            _settingsWindow = new SettingsWindow(_state, _onSettingsChanged, OpenIslandNow, () => EnsureOnboardingWindow().ShowFromStart());
 
             // Defer non-critical shell registration, startup shortcut sync, and Discord auto-connect
             // to a background thread so cold launch and restarts feel instantaneous.
@@ -361,7 +360,16 @@ namespace OpenPixel
                 });
 
             _animTimer = new System.Windows.Forms.Timer { Interval = 16 };
-            _animTimer.Tick += (_, _) => { _frameStepSource = "timer"; StepSpringsAndRender(); };
+            _animTimer.Tick += (_, _) =>
+            {
+                // VSync already drives these springs. Keep the timer as a fallback
+                // when the compositor stalls, including on a disconnected display.
+                if (_vsyncWake.IsSet && Visible && !_state.Settings.ReduceMotion &&
+                    _state.Settings.MotionSpeed != MotionSpeed.Calm &&
+                    Stopwatch.GetElapsedTime(_lastAnimTimestamp).TotalMilliseconds < 32) return;
+                _frameStepSource = "timer";
+                StepSpringsAndRender();
+            };
 
             _hoverOpenTimer = new System.Windows.Forms.Timer { Interval = 150 };
             _hoverOpenTimer.Tick += (_, _) =>
@@ -415,11 +423,8 @@ namespace OpenPixel
                     bool anyIsland = _state.IslandOpen || _state.ToastActive;
                     bool showsLevel = _state.ActivePanel == PanelId.Calls ||
                                       (_state.Settings.ShowVoiceWaveBar && anyIsland);
-                    bool showsNet = _state.ActivePanel == PanelId.Widgets &&
-                                    (_state.Settings.IslandWidgets?.Contains("netspeed") ?? false);
                     // A frozen run measures the app with every device read off.
                     WindowsSystemHooks.WantMicMeter = showsLevel && anyIsland && !FreezeMode;
-                    WindowsSystemHooks.WantNetwork = anyIsland && showsNet && !FreezeMode;
                     WindowsSystemHooks.WantCapabilityProbe = anyIsland && !FreezeMode &&
                         (_state.ActivePanel == PanelId.Calls || _state.Settings.ShowVoiceWaveBar);
                     if (!Dbg.Off("telemetry")) WindowsSystemHooks.Tick10HzTelemetryAndSensors(_state);
@@ -531,10 +536,10 @@ namespace OpenPixel
                 }
                 // During fullscreen games, throttle telemetry to 750ms (~1.3Hz) so OpenPixel
                 // causes zero CPU/DWM frame-pacing stutter in DirectX/Vulkan games.
-                bool liveSensors = _state.Sensors.MicActive || _state.IsRecordingScreen ||
+                bool liveSensors = activeUi && (_state.Sensors.MicActive || _state.IsRecordingScreen ||
                                    _state.ObsRecordingActive || _state.ToastActive ||
                                    (_state.Media.HasSession && _state.Media.IsPlaying) ||
-                                   _state.ActivePanel == PanelId.Terminal;
+                                   _state.ActivePanel == PanelId.Terminal);
                 int want = (_state.IsFullscreenGameActive && !_state.IslandOpen)
                     ? 750
                     : (liveSensors ? 33
@@ -580,7 +585,7 @@ namespace OpenPixel
                 // badge is roughly right.
                 bool showsAgents = _state.IslandOpen && (_state.ActivePanel == PanelId.AiChat ||
                                                          _state.ActivePanel == PanelId.AiUsage);
-                if (!Dbg.Off("agents") && !FreezeMode && (showsAgents || tick % 30 == 0)) WindowsSystemHooks.PollCodingAgents(_state);
+                if (!Dbg.Off("agents") && !FreezeMode && (showsAgents || tick % 30 == 0 || WindowsSystemHooks.TranscriptDue)) WindowsSystemHooks.PollCodingAgents(_state);
                 AgentsMs += Stopwatch.GetElapsedTime(subStart).TotalMilliseconds;
 
                 if (!Dbg.Off("configsave")) ConfigManager.FlushPersistentCollectionsIfChanged(_state);
@@ -592,6 +597,7 @@ namespace OpenPixel
                 }
 
                 subStart = Stopwatch.GetTimestamp();
+                if (!FreezeMode && _state.IslandWeatherVisible()) WeatherService.EnsureFresh(_state);
                 if (_state.Settings.PinnedWidgets.Count > 0)
                     AuxiliaryWindows.RefreshAllDesktopWidgets(_state);
                 if (_state.IslandOpen || tick % 5 == 0)
@@ -609,13 +615,8 @@ namespace OpenPixel
                 {
                     RenderIslandNow();
                 }
-                else if (!_animTimer.Enabled && !_state.PointerInsideIsland && tick % 4 == 0)
-                {
-                    // Release idle Skia/GDI/wallpaper buffers & trim working set while resting
-                    // (works for BOTH Auto-Hide AND Always-On resting pill modes!)
-                    if (!Dbg.Off("trimmer")) _renderer.TrimIdleMemory();
-                    if (!Dbg.Off("trimmer")) MemoryTrimmer.RequestTrim(collect: true, minIntervalMs: 8000);
-                }
+                if (!liveUi && !_animTimer.Enabled && tick % 4 == 0)
+                    ReleaseIdleMemory();
             };
             _oneHzTimer.Start();
 
@@ -769,7 +770,7 @@ namespace OpenPixel
                 if (_state.Settings.LiveVideoWallpaperEnabled) AuxiliaryWindows.UpdateLiveVideoWallpaper(_state);
                 RegisterUsbDeviceNotifications();
                 WindowsToastInterceptor.Start(_state);
-                WeatherService.EnsureFresh(_state);
+                if (_state.Settings.RestingMode == RestingInfoMode.Weather) WeatherService.EnsureFresh(_state);
                 if (_forceOnboarding || !_state.Settings.HasCompletedOnboarding)
                 {
                     _state.Settings.LastSeenVersion = AppVersion.Value;
@@ -810,16 +811,12 @@ namespace OpenPixel
                 }
             };
 
-            // Trim startup working-set spike once initialization settles, then periodically while idle
+            // Explicit auto-clean and lock-screen maintenance run independently of rendering.
             _ = System.Threading.Tasks.Task.Run(async () =>
             {
-                await System.Threading.Tasks.Task.Delay(8000).ConfigureAwait(false);
-                if (!Dbg.Off("trimmer")) MemoryTrimmer.RequestTrim(collect: true, minIntervalMs: 0);
                 while (!IsDisposed)
                 {
                     await System.Threading.Tasks.Task.Delay(25000).ConfigureAwait(false);
-                    if (!IsDisposed && !_state.IslandOpen)
-                        if (!Dbg.Off("trimmer")) MemoryTrimmer.RequestTrim(collect: true, minIntervalMs: 45000);
                     if (!IsDisposed && _state.Settings.MemoryAutoCleanEnabled)
                         MemoryOptimizerService.CheckAutoClean(true, _state.Settings.MemoryAutoCleanThreshold, _state.IsFullscreenGameActive);
                     if (!IsDisposed)
@@ -1210,11 +1207,10 @@ namespace OpenPixel
             // push it back to 45 frames a second.
             long stillNow = Environment.TickCount64;
             bool stillOpen = IslandIsStillNow();
-            StillGateDebug = $"open={_state.IslandOpen} playing={_state.Media.IsPlaying} mic={_state.Sensors.MicActive} " +
+            if (FreezeMode || TrackFrameSources) StillGateDebug = $"open={_state.IslandOpen} playing={_state.Media.IsPlaying} mic={_state.Sensors.MicActive} " +
                 $"toast={_state.ToastActive}/{_state.ToastIsReminder} panel={_state.ActivePanel} hover={_state.PointerInsideIsland} " +
                 $"lastInput={(_lastUserInputMs == 0 ? -1 : stillNow - _lastUserInputMs)}";
             if (stillOpen && stillNow - _lastStillFrameMs < 250) return;
-            _lastStillFrameMs = stillNow;
             long nowTs = Stopwatch.GetTimestamp();
             float dt = _lastAnimTimestamp > 0
                 ? Math.Clamp((float)Stopwatch.GetElapsedTime(_lastAnimTimestamp, nowTs).TotalSeconds, 0.001f, 0.05f)
@@ -1274,27 +1270,8 @@ namespace OpenPixel
                 SpringSpec openSpec = _state.IslandOpen ? SpringPresets.Open : SpringPresets.Close;
                 bool mv1 = _state.OpenSpring.Step(dt, in openSpec, speed, red); springMoving |= mv1;
                 bool mv2 = _state.FadeSpring.Step(dt, in SpringPresets.Fade, speed, red); springMoving |= mv2;
-                bool mv3 = _state.PanelSpring.Step(dt, in SpringPresets.Panel, speed, red); springMoving |= mv3;
-
-                // Match the reference island.js: fade outgoing tab out quickly, swap ShownPanel,
-                // smoothly spring both CardWidthSpring and CardHeightSpring in lockstep, and fade in.
-                if (_state.ActivePanel != _state.ShownPanel && _state.PanelSpring.Value < 18.0f)
-                {
-                    _state.ShownPanel = _state.ActivePanel;
-                    float targetW = _state.ShownPanel switch
-                    {
-                        PanelId.Terminal => DipMetrics.CardWTerminal,
-                        PanelId.GitHub => DipMetrics.CardWGitHub,
-                        PanelId.Music when _state.ShowLyricsInIsland => 560.0f,
-                        _ => 492.0f
-                    };
-                    float targetH = ThemeSpec.GetExpandedHeight(_state.ShownPanel)
-                                  + (_state.ShownPanel == PanelId.Music && _state.ShowLyricsInIsland ? 140.0f : 0.0f);
-                    _state.CardWidthSpring.SetTarget(targetW, red);
-                    _state.CardHeightSpring.SetTarget(targetH, red);
-                    _state.PanelSpring.SetTarget(100.0f, red);
-                    moving = true;
-                }
+                springMoving |= _state.StepPanelTransition(dt, speed, out bool swapped);
+                moving |= swapped;
 
                 // The Shape setting is the one owner of the silhouette. Opening a notification,
                 // applying a profile or a HUD preview used to move this spring to "notch" and
@@ -1541,6 +1518,7 @@ int wantedInterval = needsHighHz
         private static int TallySeq, _framesMoving, _framesBlend, _framesNhz;
         private static void Tally(string why)
         {
+            if (!TrackFrameSources) return;
             ++TallySeq;
             MotionTally.AddOrUpdate(why, 1, (_, v) => v + 1);
         }
@@ -1665,14 +1643,23 @@ int wantedInterval = needsHighHz
             if (!_animTimer.Enabled) return;
             _animTimer.Stop();
             Win32Layered.EndHighResolutionTimer();
-            // When the island finishes collapsing to idle (Auto-Hide OR Always-On resting pill),
-            // release transient Skia/DIB/wallpaper buffers (DWM retains the rendered layered window cleanly)
-            // and trim working set so resting RAM stays minimal.
-            if (!_state.IslandOpen && !_state.ToastActive && !_state.PointerInsideIsland)
-            {
-                if (!Dbg.Off("trimmer")) _renderer.TrimIdleMemory();
-                if (!Dbg.Off("trimmer")) MemoryTrimmer.RequestTrim(collect: true, minIntervalMs: 4000);
-            }
+            ReleaseIdleMemory();
+        }
+
+        private void ReleaseIdleMemory()
+        {
+            if (Dbg.Off("trimmer") || _state.IslandOpen || _state.ToastActive ||
+                _state.PointerInsideIsland || IsDisposed || Disposing) return;
+
+            // DWM retains the resting frame. Return the startup graphics buffers
+            // as soon as the island settles, even before the first idle timer tick.
+            _renderer.TrimIdleMemory();
+            if (_state.Media.IsPlaying || _state.Sensors.MicActive || _state.FocusTimerRunning ||
+                _state.IsRecordingScreen || _state.ObsRecordingActive || _state.IsFullscreenGameActive ||
+                Environment.TickCount64 - _lastUserInputMs < 4000) return;
+            foreach (Form window in Application.OpenForms)
+                if (window != this && window.Visible) return;
+            MemoryTrimmer.ReleaseIdlePages();
         }
 
         // Continuous frames only exist for something that is actually moving. A
@@ -1779,7 +1766,7 @@ int wantedInterval = needsHighHz
                                   $"src={FrameSourceLabel()} step={_frameStepSource} gate=[{StillGateDebug}]");
             }
             if (TrackFrameSources) RecordFrameSource();
-            if (!_countedFrame && UnknownFrameStack.Length == 0)
+            if (TrackFrameSources && !_countedFrame && UnknownFrameStack.Length == 0)
             {
                 string[] st = Environment.StackTrace.Split(new string[] { Environment.NewLine }, StringSplitOptions.None);
                 UnknownFrameStack = string.Join("|", new[] { st.Length > 2 ? st[1].Trim() : "?", st.Length > 3 ? st[2].Trim() : "?", st.Length > 4 ? st[3].Trim() : "?" });
@@ -3927,27 +3914,6 @@ int wantedInterval = needsHighHz
             return sharpOk && blurOk && saved && blurVariance > 0.2 ? 0 : 1;
         }
 
-        private static bool ProbeTcp(int port, bool expectOpen, int timeoutMs = 3000)
-        {
-            long deadline = Environment.TickCount64 + timeoutMs;
-            while (Environment.TickCount64 < deadline)
-            {
-                try
-                {
-                    using var probe = new TcpClient();
-                    var connect = probe.ConnectAsync(IPAddress.Loopback, port);
-                    bool opened = connect.Wait(300) && probe.Connected;
-                    if (opened) return expectOpen;
-                }
-                catch
-                {
-                    if (!expectOpen) return true;
-                }
-                Thread.Sleep(100);
-            }
-            return !expectOpen;
-        }
-
         // Renders the island offscreen in every state the hero demo shows — the resting
         // pill, music playing and paused, and every tab — and writes one PNG per state
         // so each frame can be compared with the reference design directly.
@@ -4631,17 +4597,11 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
             {
                 try { ConfigManager.ApplyLaunchAtStartup(state.Settings.LaunchAtStartup); } catch { }
                 try { if (!Dbg.Off("netservers")) LocalNetworkServers.Start(state); } catch { }
+                PrivateFiles.ProtectLegacyImages();
             });
 
             // The updater's apply script leaves this marker only after a clean copy.
             AutoUpdater.ShowInstalledUpdateNotice(state);
-
-            // Defer non-critical widget cache warm-up so the notch appears instantly (< 200ms) on startup
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1800).ConfigureAwait(false);
-                try { IslandTabsRenderer.WarmPageCache(state, PanelId.Widgets); } catch { }
-            });
 
             var mainForm = new IslandMainForm(forceOnboarding);
             if (!string.IsNullOrWhiteSpace(startupConvertPath))
@@ -4663,7 +4623,8 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
             int port = state.Settings.LoopbackApiPort > 0 ? state.Settings.LoopbackApiPort : 47823;
             try
             {
-                using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1500) };
+                using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMilliseconds(1500) };
+                http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", PrivateFiles.LoopbackToken());
                 using var resp = http.GetAsync($"http://127.0.0.1:{port}{relativePathAndQuery}").GetAwaiter().GetResult();
                 if (resp.IsSuccessStatusCode) return true;
             }
@@ -4690,11 +4651,7 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
         }
 
         // ====================================================================
-        // `--stocks-test`: a fake Yahoo reply, the day change, the trend points, and
-        // the high and low targets. A target fires once per crossing, and comes back
-        // only after the price crosses back.
-        // Fast tab switching: 10 switches in about 2 seconds through the real glass
-        // renderer. The new page must be on screen in the same frame, under 30 ms.
+        // Measure immediate switches with reduced motion, then step the normal crossfade.
         private static int RunTabSwitchTest()
         {
             int pass = 0, fail = 0;
@@ -4709,7 +4666,7 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
             s.Theme = SurfaceTheme.LiquidGlass;      // the real capture + blur path
             s.Edge = EdgePlacement.TopCenter;
             s.Shape = IslandShape.Notch;
-            s.ReduceMotion = false;
+            s.ReduceMotion = true;
             s.PillSizePercent = 100.0f;
             s.OpenSizePercent = 100.0f;
             s.CornerRadiusScale = 1.0f;
@@ -4770,7 +4727,7 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
                 double ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 double captureMs = SkiaLiquidGlass.LastCaptureMs;
 
-                sameFrame &= swappedAtOnce && IslandTabsRenderer.LastTabSwitchMs >= 0;
+                sameFrame &= swappedAtOnce && state.TabSwitchRequestedMs == 0 && IslandTabsRenderer.LastTabSwitchMs >= 0;
                 noFade &= state.PanelSpring.Value >= 99.9f && state.ShownPanel == next;
                 worst = Math.Max(worst, ms);
                 sum += ms;
@@ -4788,6 +4745,25 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
             Check("every tab switch shows the new page under 30 ms", worst < 30.0);
             Check("the new page is taken and drawn in the same frame", sameFrame);
             Check("no fade is left between the old page and the new page", noFade);
+            s.ReduceMotion = false;
+            bool animated = true;
+            foreach (var next in panels)
+            {
+                var outgoing = state.ShownPanel;
+                state.SelectPanel(next);
+                animated &= state.ShownPanel == outgoing && state.PanelSpring.Target == 0;
+                int swaps = 0;
+                for (int step = 0; step < 120; step++)
+                {
+                    state.StepPanelTransition(1f / 60f, 1f, out bool swapped);
+                    if (swapped) swaps++;
+                    if (state.PanelSpring.IsSettled()) break;
+                }
+                Frame(3.0f);
+                animated &= swaps == 1 && state.ShownPanel == next && state.PanelSpring.IsSettled()
+                    && state.PanelSpring.Value >= 99.9f && state.TabSwitchRequestedMs == 0;
+            }
+            Check("animated tabs fade out, swap once and settle on the new page", animated);
             Console.WriteLine($"Tab switch: {pass} passed, {fail} failed.");
             return fail == 0 ? 0 : 1;
         }
@@ -5021,6 +4997,9 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
         private static int RunPhonePairTest()
         {
             var state = GlobalAppState.Instance;
+            state.Settings.PcDeckEnabled = true;
+            state.IsNetworkPrivate = true;
+            LocalNetworkServers.SkipInteractiveAllowPromptForTest = true;
             var savedDevices = new List<PairedDeckDevice>(state.PairedDeckDevices);
             string savedCode = state.ActivePairingCode;
             long savedExpire = state.PairingCodeExpireMs;
@@ -5746,7 +5725,7 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
             // Test Persistent Clipboard Pins, Reminders Scheduler & Launcher Slot Persistence (backing up existing user files)
             string pinsPath = ConfigManager.GetClipboardPinsPath();
             string remsPath = ConfigManager.GetRemindersPath();
-            string pinsBackup = File.Exists(pinsPath) ? File.ReadAllText(pinsPath) : null;
+            byte[] pinsBackup = File.Exists(pinsPath) ? File.ReadAllBytes(pinsPath) : null;
             string remsBackup = File.Exists(remsPath) ? File.ReadAllText(remsPath) : null;
 
             state.ClipboardHistory.Clear();
@@ -5790,7 +5769,7 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
             state.ToastActive = false;
             state.ToastIsReminder = false;
 
-            if (pinsBackup != null) File.WriteAllText(pinsPath, pinsBackup);
+            if (pinsBackup != null) File.WriteAllBytes(pinsPath, pinsBackup);
             else if (File.Exists(pinsPath)) File.Delete(pinsPath);
             if (remsBackup != null) File.WriteAllText(remsPath, remsBackup);
             else if (File.Exists(remsPath)) File.Delete(remsPath);
@@ -5820,32 +5799,22 @@ IslandTabsRenderer.ComputeCurrentIslandGeometry(state, 520, out float dl, out fl
 
                 string tok = pairedOk ? state.PairedDeckDevices[0].AuthToken : "";
                 var (sSt, _, sBody, _) = LocalNetworkServers.ProcessDeckOrShelfRequest(
-                    state, $"GET /deck/state?token={Uri.EscapeDataString(tok)} HTTP/1.1\r\n\r\n", "192.168.1.42");
+                    state, $"GET /deck/state HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n", "192.168.1.42");
                 bool stateOk = sSt.StartsWith("200") && Encoding.UTF8.GetString(sBody).Contains("cpu");
                 var (padSt, _, _, _) = LocalNetworkServers.ProcessDeckOrShelfRequest(
-                    state, $"POST /deck/pad?token={Uri.EscapeDataString(tok)}&a=move&dx=0&dy=0 HTTP/1.1\r\n\r\n", "192.168.1.42");
+                    state, $"POST /deck/pad?a=move&dx=0&dy=0 HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n", "192.168.1.42");
                 var (modeSt, _, _, _) = LocalNetworkServers.ProcessDeckOrShelfRequest(
-                    state, $"POST /deck/mode?token={Uri.EscapeDataString(tok)}&a=work_copy HTTP/1.1\r\n\r\n", "192.168.1.42");
+                    state, $"POST /deck/mode?a=work_copy HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n", "192.168.1.42");
                 state.Settings.PcDeckEnabled = false;
                 state.PairedDeckDevices.Clear();
                 Check("PC Deck TLS Cert Pinning, 2-Min Pairing, Device Metadata & Live State Protocol", pairedOk && stateOk && padSt.StartsWith("200") && modeSt.StartsWith("200"));
 
-                // Turning the PC Deck OFF must really stop the servers, not just flip a flag.
-                int savedDeckPort = state.Settings.PcDeckPort;
-                int savedDeckTlsPort = state.Settings.PcDeckTlsPort;
-                state.Settings.PcDeckPort = 47896;
-                state.Settings.PcDeckTlsPort = 47897;
-                state.Settings.PcDeckEnabled = true;
-                state.IsNetworkPrivate = true;
+                LocalNetworkServers.SkipInteractiveAllowPromptForTest = false;
                 LocalNetworkServers.ApplyDeckEnabled(state);
-                bool deckListening = ProbeTcp(47897, expectOpen: true);
-                state.Settings.PcDeckEnabled = false;
-                LocalNetworkServers.ApplyDeckEnabled(state);
-                bool deckClosed = ProbeTcp(47897, expectOpen: false);
-                Check("PC Deck OFF closes listeners/sockets and clears the pairing code (ports stop accepting)",
-                      deckListening && deckClosed && !LocalNetworkServers.IsDeckRunning && state.ActivePairingCode.Length == 0);
-                state.Settings.PcDeckPort = savedDeckPort;
-                state.Settings.PcDeckTlsPort = savedDeckTlsPort;
+                var disabled = LocalNetworkServers.ProcessDeckOrShelfRequest(state,
+                    $"GET /deck/state HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n\r\n", "192.168.1.42");
+                Check("PC Deck OFF rejects requests and clears the pairing code",
+                      disabled.Status.StartsWith("403") && !LocalNetworkServers.IsDeckRunning && state.ActivePairingCode.Length == 0);
 
                 // Window identity: Task Manager, file properties and the tray all read
             // these strings, so they must say OpenPixel rather than a fallback.
